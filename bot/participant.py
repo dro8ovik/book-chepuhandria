@@ -53,7 +53,14 @@ class Participant:
             await self.menu(chat_id)
 
     async def menu(self, chat_id):
-        await self.say(chat_id, "Меню родителя", ("Мои дети", "children"),
+        active = self.store.one(
+            """SELECT c.name,c.id FROM parents p JOIN children c ON c.id=p.active_child
+               WHERE p.telegram_id=?""", chat_id,
+        )
+        title = "Меню родителя"
+        if active:
+            title += f"\nАктивный профиль: {active['name']} · №{active['id']}"
+        await self.say(chat_id, title, ("Мои дети", "children"),
                        ("Добавить ребёнка", "add"), ("О Чёрном Коте", "intro"))
 
     async def children(self, chat_id, parent):
@@ -156,6 +163,11 @@ class Participant:
             return
         if action == "child":
             await self.profile(chat_id, child)
+        elif action == "active":
+            if child["mode"] == "shared" and child["status"] != "deleting":
+                self.store.write("UPDATE parents SET active_child=? WHERE telegram_id=?", child_id, chat_id)
+                await self.say(chat_id, f"Активный профиль: {child['name']} · №{child_id}",
+                               ("Мои дети", "children"))
         elif action == "invite":
             await self.invite(chat_id, child_id)
         elif action in {"shared", "separate", "disconnect"}:
@@ -168,6 +180,8 @@ class Participant:
         binding = self.store.one("SELECT * FROM chat_bindings WHERE child_id=?", ident)
         buttons = []
         if child["status"] != "deleting":
+            if child["mode"] == "shared" and binding:
+                buttons.append(("Выбрать активным", f"active:{ident}"))
             if child["mode"] == "separate" and not binding:
                 pending = self.invitations.pending(chat_id, ident)
                 if pending:
@@ -179,7 +193,9 @@ class Participant:
                 buttons.append(("Участвовать через мой чат", f"shared:{ident}"))
             else:
                 buttons.append(("Участвовать через отдельный аккаунт", f"separate:{ident}"))
-        await self.say(chat_id, f"{child['name']} · №{ident}, {child['age']} лет",
+        status = {"pending": "ожидает активации", "active": "участвует",
+                  "paused": "на паузе", "deleting": "удаляется"}[child["status"]]
+        await self.say(chat_id, f"{child['name']} · №{ident}, {child['age']} лет · {status}",
                        *buttons, ("Мои дети", "children"))
 
 

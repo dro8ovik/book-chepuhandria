@@ -54,6 +54,16 @@ CREATE TABLE IF NOT EXISTS invitations (
     claimant INTEGER,
     request_id TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS message_routes (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    PRIMARY KEY(chat_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS pending_routes (
+    chat_id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL
+);
 """
 
 
