@@ -40,6 +40,20 @@ CREATE TABLE IF NOT EXISTS admin_topics (
     state TEXT NOT NULL DEFAULT 'new' CHECK (state IN ('new', 'creating', 'ready')),
     UNIQUE (group_id, thread_id)
 );
+CREATE TABLE IF NOT EXISTS chat_bindings (
+    child_id INTEGER PRIMARY KEY REFERENCES children(id) ON DELETE CASCADE,
+    telegram_id INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('shared', 'separate'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS separate_account
+    ON chat_bindings(telegram_id) WHERE mode='separate';
+CREATE TABLE IF NOT EXISTS invitations (
+    child_id INTEGER PRIMARY KEY REFERENCES children(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL UNIQUE,
+    expires_at INTEGER NOT NULL,
+    claimant INTEGER,
+    request_id TEXT UNIQUE
+);
 """
 
 
@@ -93,5 +107,10 @@ class Store:
                 (child_id, parent_id, draft["version"], draft["granted_at"]),
             )
             db.execute("INSERT INTO admin_topics(child_id,group_id) VALUES (?,?)", (child_id, group_id))
+            if mode == "shared":
+                db.execute(
+                    """INSERT INTO chat_bindings(child_id,telegram_id,mode)
+                       SELECT ?,telegram_id,'shared' FROM parents WHERE id=?""", (child_id, parent_id),
+                )
             db.execute("DELETE FROM registration WHERE parent_id=?", (parent_id,))
             return child_id

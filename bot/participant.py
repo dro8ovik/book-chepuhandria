@@ -3,6 +3,7 @@ import time
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from .invitations import Invitations
 from .terms import INTRO, TERMS, TERMS_VERSION
 from .topics import create_topic
 
@@ -18,6 +19,7 @@ class Participant:
         self.store = store
         self.bot = bot
         self.config = config
+        self.invitations = Invitations(store)
 
     async def say(self, chat_id, text, *buttons):
         await self.bot.send_message(chat_id, text, reply_markup=keyboard(*buttons) if buttons else None)
@@ -33,7 +35,16 @@ class Participant:
             await self.say(chat_id, "Мультфильм пока недоступен.")
         await self.say(chat_id, "Открыть меню?", ("Продолжить" if first else "В меню", "menu"))
 
-    async def start(self, chat_id):
+    async def start(self, chat_id, payload=""):
+        if payload.startswith("invite_"):
+            await self.claim(chat_id, payload.removeprefix("invite_"))
+            return
+        if self.store.one("SELECT 1 FROM chat_bindings WHERE telegram_id=? AND mode='separate'", chat_id):
+            await self.say(chat_id, "Игровой аккаунт подключён. Участие активирует администратор.")
+            return
+        if self.store.one("SELECT 1 FROM invitations WHERE claimant=? AND expires_at>?", chat_id, int(time.time())):
+            await self.say(chat_id, "Подключение ожидает подтверждения родителя.")
+            return
         parent = self.store.parent(chat_id)
         if not parent["welcomed"]:
             await self.intro(chat_id, first=True)
@@ -49,7 +60,8 @@ class Participant:
         children = self.store.all(
             "SELECT * FROM children WHERE parent_id=? ORDER BY id", parent["id"],
         )
-        labels = [(row["name"], f"child:{row['id']}") for row in children]
+        labels = [(f"{row['name']} · №{row['id']}" +
+                   (" (активный)" if row["id"] == parent["active_child"] else ""), f"child:{row['id']}") for row in children]
         await self.say(chat_id, "Мои дети" if labels else "Профилей пока нет.",
                        *labels, ("В меню", "menu"))
 
@@ -98,8 +110,78 @@ class Participant:
         await self.say(chat_id, f"Профиль создан. {status} Участие ожидает активации.",
                        ("Мои дети", "children"))
 
+        child_row = self.store.owner(chat_id, child)
+        if child_row["mode"] == "separate":
+            await self.invite(chat_id, child)
+
+    async def invite(self, chat_id, child_id):
+        bot_info = await self.bot.get_me()
+        token = self.invitations.issue(chat_id, child_id)
+        if token:
+            link = f"https://t.me/{bot_info.username}?start=invite_{token}"
+            await self.say(chat_id, "Передайте ссылку ребёнку, если его возраст допускает "
+                           f"использование Telegram. Ссылка действует 24 часа.\n{link}")
+
+    async def claim(self, chat_id, token):
+        request = self.invitations.claim(token, chat_id)
+        if not request:
+            await self.say(chat_id, "Приглашение недоступно. Попросите родителя выпустить новую ссылку.")
+            return
+        await self.say(chat_id, "Подключение ожидает подтверждения родителя.")
+        await self.approval_prompt(request["telegram_id"], request["name"], chat_id, request["request_id"])
+
+    async def approval_prompt(self, owner, name, claimant, request_id):
+        account = await self.bot.get_chat(claimant)
+        identity = f"@{account.username}" if account.username else str(claimant)
+        await self.say(owner, f"Аккаунт {identity} запросил подключение к профилю «{name}». "
+                       "Подтвердите, если узнаёте аккаунт ребёнка.",
+                       ("Подтвердить", f"approve:{request_id}"),
+                       ("Отклонить", f"reject:{request_id}"))
+
     async def profile_action(self, chat_id, data):
-        return
+        action, _, value = data.partition(":")
+        if action in {"approve", "reject"}:
+            account = self.invitations.decide(chat_id, value, action == "approve")
+            if account:
+                await self.say(chat_id, "Аккаунт подключён." if action == "approve" else "Заявка отклонена.")
+                await self.say(account, "Подключение подтверждено." if action == "approve" else "Заявка отклонена.")
+            else:
+                await self.say(chat_id, "Заявка недоступна.")
+            return
+        if len(value) > 18 or not value.isascii() or not value.isdecimal():
+            return
+        child_id = int(value)
+        child = self.store.owner(chat_id, child_id)
+        if not child:
+            return
+        if action == "child":
+            await self.profile(chat_id, child)
+        elif action == "invite":
+            await self.invite(chat_id, child_id)
+        elif action in {"shared", "separate", "disconnect"}:
+            mode = "separate" if action == "disconnect" else action
+            if self.invitations.set_mode(chat_id, child_id, mode):
+                await self.profile(chat_id, self.store.owner(chat_id, child_id))
+
+    async def profile(self, chat_id, child):
+        ident = child["id"]
+        binding = self.store.one("SELECT * FROM chat_bindings WHERE child_id=?", ident)
+        buttons = []
+        if child["status"] != "deleting":
+            if child["mode"] == "separate" and not binding:
+                pending = self.invitations.pending(chat_id, ident)
+                if pending:
+                    await self.approval_prompt(chat_id, child["name"], pending["claimant"], pending["request_id"])
+                buttons.append(("Выпустить новую ссылку", f"invite:{ident}"))
+            if binding and child["mode"] == "separate":
+                buttons.append(("Отключить игровой аккаунт", f"disconnect:{ident}"))
+            if not binding or child["mode"] == "separate":
+                buttons.append(("Участвовать через мой чат", f"shared:{ident}"))
+            else:
+                buttons.append(("Участвовать через отдельный аккаунт", f"separate:{ident}"))
+        await self.say(chat_id, f"{child['name']} · №{ident}, {child['age']} лет",
+                       *buttons, ("Мои дети", "children"))
+
 
     async def registration_message(self, message):
         draft = self.store.one(
