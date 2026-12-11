@@ -71,6 +71,7 @@ async def test_reply_routes_to_original_child_after_switch(store):
 async def test_ambiguity_requires_valid_one_time_choice(store):
     bot, _, messages, _, first, second = setup(store)
     store.write("UPDATE children SET status='active'")
+    store.write("UPDATE parents SET active_child=NULL")
     await messages.from_player(private("photo"))
     bot.copy_message.assert_not_awaited()
     await messages.choose(99, f"route:44:{first}")

@@ -36,3 +36,26 @@ def test_expired_and_rejected_claim(store):
     now[0] += 86400
     assert invites.decide(10, request, True) is None
     assert store.one("SELECT * FROM chat_bindings") is None
+
+
+def test_two_sqlite_connections_cannot_accept_same_invitation(store):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from bot.storage import Store
+
+    child = register(store, store.parent(10)["id"], mode="separate")
+    token = Invitations(store, lambda: 100).issue(10, child)
+    path = store.one("PRAGMA database_list")["file"]
+    barrier = Barrier(2)
+
+    def claim(account):
+        connection = Store(path)
+        try:
+            barrier.wait(timeout=5)
+            return Invitations(connection, lambda: 100).claim(token, account)
+        finally:
+            connection.db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(row is not None for row in pool.map(claim, [20, 21])) == 1

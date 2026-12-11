@@ -1,3 +1,4 @@
+import secrets
 import time
 
 from aiogram.exceptions import TelegramAPIError
@@ -88,26 +89,31 @@ class Participant:
         if data == "children":
             await self.children(chat_id, parent)
         elif data == "add":
+            nonce = secrets.token_hex(8)
             self.store.write(
-                """INSERT INTO registration(parent_id,step,version) VALUES (?, 'consent', ?)
+                """INSERT INTO registration(parent_id,step,version,nonce) VALUES (?, 'consent', ?, ?)
                    ON CONFLICT(parent_id) DO UPDATE SET step='consent', version=excluded.version,
-                   granted_at=NULL, name=NULL, age=NULL""", parent_id, TERMS_VERSION,
+                   nonce=excluded.nonce, granted_at=NULL, name=NULL, age=NULL""",
+                parent_id, TERMS_VERSION, nonce,
             )
-            await self.say(chat_id, TERMS, ("Подтверждаю", f"consent:{TERMS_VERSION}"),
-                           ("Отказаться", "cancel"))
-        elif data == "cancel":
-            self.store.write("DELETE FROM registration WHERE parent_id=?", parent_id)
+            await self.say(chat_id, TERMS, ("Подтверждаю", f"consent:{nonce}"),
+                           ("Отказаться", f"cancel:{nonce}"))
+        elif data.startswith("cancel:"):
+            self.store.write("DELETE FROM registration WHERE parent_id=? AND nonce=?", parent_id, data[7:])
             await self.menu(chat_id)
-        elif data == f"consent:{TERMS_VERSION}":
+        elif data.startswith("consent:"):
+            nonce = data[8:]
             changed = self.store.write(
                 """UPDATE registration SET step='name', granted_at=?
-                   WHERE parent_id=? AND step='consent' AND version=?""",
-                int(time.time()), parent_id, TERMS_VERSION,
+                   WHERE parent_id=? AND step='consent' AND version=? AND nonce=?""",
+                int(time.time()), parent_id, TERMS_VERSION, nonce,
             )
             if changed:
-                await self.say(chat_id, "Как зовут ребёнка? Можно указать псевдоним.", ("Отмена", "cancel"))
-        elif data in {"mode:shared", "mode:separate"}:
-            child = self.store.register(parent_id, data.split(":")[1], self.config.group)
+                await self.say(chat_id, "Как зовут ребёнка? Можно указать псевдоним.",
+                               ("Отмена", f"cancel:{nonce}"))
+        elif data.startswith(("mode:shared:", "mode:separate:")):
+            _, mode, nonce = data.split(":", 2)
+            child = self.store.register(parent_id, mode, self.config.group, nonce)
             if child is not None:
                 ready = await create_topic(self.store, self.bot, child, self.config.group)
                 await self.registered(chat_id, child, ready)
@@ -116,7 +122,10 @@ class Participant:
 
     async def registered(self, chat_id, child, ready):
         status = "Тема создана." if ready else "Тема ожидает настройки администратором."
-        await self.say(chat_id, f"Профиль создан. {status} Участие ожидает активации.",
+        active = self.store.one("SELECT 1 FROM parents WHERE active_child=?", child)
+        name = self.store.owner(chat_id, child)["name"]
+        label = f"\nАктивный профиль: {name} · №{child}" if active else ""
+        await self.say(chat_id, f"Профиль создан. {status} Участие ожидает активации.{label}",
                        ("Мои дети", "children"))
 
         child_row = self.store.owner(chat_id, child)
@@ -233,6 +242,7 @@ class Participant:
         if not draft:
             return False
         chat_id = message.chat.id
+        nonce = draft["nonce"]
         value = (message.text or "").strip()
         if draft["step"] == "name":
             if not value or len(value) > 64 or not value.isprintable():
@@ -240,7 +250,7 @@ class Participant:
             else:
                 self.store.write("UPDATE registration SET step='age', name=? WHERE parent_id=?",
                                  value, draft["parent_id"])
-                await self.say(chat_id, "Укажите возраст в полных годах.", ("Отмена", "cancel"))
+                await self.say(chat_id, "Укажите возраст в полных годах.", ("Отмена", f"cancel:{nonce}"))
         elif draft["step"] == "age":
             if not (value.isascii() and value.isdecimal() and len(value) <= 2 and 0 <= int(value) <= 17):
                 await self.say(chat_id, "Укажите целое число от 0 до 17.")
@@ -248,9 +258,9 @@ class Participant:
                 self.store.write("UPDATE registration SET step='mode', age=? WHERE parent_id=?",
                                  int(value), draft["parent_id"])
                 await self.say(chat_id, "Где ребёнок будет участвовать?",
-                               ("В моём чате под присмотром", "mode:shared"),
-                               ("В своём Telegram, если возраст позволяет", "mode:separate"),
-                               ("Отмена", "cancel"))
+                               ("В моём чате под присмотром", f"mode:shared:{nonce}"),
+                               ("В своём Telegram, если возраст позволяет", f"mode:separate:{nonce}"),
+                               ("Отмена", f"cancel:{nonce}"))
         else:
-            await self.say(chat_id, "Продолжите анкету с помощью кнопок.", ("Отмена", "cancel"))
+            await self.say(chat_id, "Продолжите анкету с помощью кнопок.", ("Отмена", f"cancel:{nonce}"))
         return True

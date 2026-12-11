@@ -52,6 +52,12 @@ class Admin:
                 "UPDATE children SET status='active' WHERE id=? AND status='pending'", child["id"],
             )
             await message.answer("Участие активировано." if updated else "Активация сейчас недоступна.")
+            if updated:
+                parent = self.store.one("SELECT telegram_id FROM parents WHERE id=?", child["parent_id"])
+                try:
+                    await self.bot.send_message(parent["telegram_id"], f"Участие для «{child['name']}» активировано.")
+                except TelegramAPIError:
+                    pass
         elif command == "/send":
             if not payload.strip():
                 await message.answer("Используйте /send <текст>.")

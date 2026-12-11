@@ -87,6 +87,10 @@ class Invitations:
             row = self.store.owner(owner_id, child_id)
             if not row or row["status"] == "deleting":
                 return False
+            db.execute(
+                """DELETE FROM pending_routes WHERE chat_id IN
+                   (SELECT telegram_id FROM chat_bindings WHERE child_id=?)""", (child_id,),
+            )
             db.execute("DELETE FROM invitations WHERE child_id=?", (child_id,))
             db.execute("DELETE FROM chat_bindings WHERE child_id=?", (child_id,))
             db.execute("UPDATE children SET mode=? WHERE id=?", (mode, child_id))

@@ -1,12 +1,12 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
 
 
 @dataclass(frozen=True)
 class Config:
-    token: str
+    token: str = field(repr=False)
     group: int
     admins: frozenset[int]
     database: str = "chepuhandria.sqlite3"

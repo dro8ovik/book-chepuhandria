@@ -17,7 +17,7 @@ def store(tmp_path):
 
 
 def register(store, parent, name="Лис", mode="shared"):
-    store.write("INSERT INTO registration VALUES (?, 'mode', 'draft-1', 100, ?, 9)", parent, name)
+    store.write("INSERT INTO registration(parent_id,step,version,granted_at,name,age) VALUES (?, 'mode', 'draft-1', 100, ?, 9)", parent, name)
     return store.register(parent, mode, -100)
 
 
@@ -52,4 +52,29 @@ async def test_uncertain_topic_result_is_not_retried(store):
     )
     assert not await create_topic(store, api, child, -100)
     assert not await create_topic(store, api, child, -100)
+    assert api.create_forum_topic.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_topic_calls_create_one_topic(store):
+    import asyncio
+
+    child = register(store, store.parent(10)["id"])
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(*args):
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(message_thread_id=101)
+
+    api = AsyncMock()
+    api.create_forum_topic.side_effect = delayed
+    task = asyncio.create_task(create_topic(store, api, child, -100))
+    await entered.wait()
+    try:
+        assert not await create_topic(store, api, child, -100)
+    finally:
+        release.set()
+        assert await task
     assert api.create_forum_topic.await_count == 1

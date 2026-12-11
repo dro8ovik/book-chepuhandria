@@ -3,7 +3,8 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 
 async def create_topic(store, bot, child_id, group_id):
     claimed = store.write(
-        "UPDATE admin_topics SET state='creating' WHERE child_id=? AND state='new' AND group_id=?",
+        """UPDATE admin_topics SET state='creating' WHERE child_id=? AND state='new' AND group_id=? AND EXISTS
+           (SELECT 1 FROM children WHERE children.id=admin_topics.child_id AND status<>'deleting')""",
         child_id, group_id,
     )
     if not claimed:

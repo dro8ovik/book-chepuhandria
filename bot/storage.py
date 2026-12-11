@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS registration (
     version TEXT NOT NULL,
     granted_at INTEGER,
     name TEXT,
-    age INTEGER
+    age INTEGER,
+    nonce TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS admin_topics (
     child_id INTEGER PRIMARY KEY REFERENCES children(id) ON DELETE CASCADE,
@@ -116,10 +117,10 @@ class Store:
                WHERE p.telegram_id=? AND c.id=?""", telegram_id, child_id,
         )
 
-    def register(self, parent_id, mode, group_id):
+    def register(self, parent_id, mode, group_id, nonce=""):
         with self.transaction() as db:
             draft = db.execute(
-                "SELECT * FROM registration WHERE parent_id=? AND step='mode'", (parent_id,),
+                "SELECT * FROM registration WHERE parent_id=? AND step='mode' AND nonce=?", (parent_id, nonce),
             ).fetchone()
             if not draft:
                 return None
@@ -136,6 +137,11 @@ class Store:
                 db.execute(
                     """INSERT INTO chat_bindings(child_id,telegram_id,mode)
                        SELECT ?,telegram_id,'shared' FROM parents WHERE id=?""", (child_id, parent_id),
+                )
+            if mode == "shared":
+                db.execute(
+                    "UPDATE parents SET active_child=? WHERE id=? AND active_child IS NULL",
+                    (child_id, parent_id),
                 )
             db.execute("DELETE FROM registration WHERE parent_id=?", (parent_id,))
             return child_id
