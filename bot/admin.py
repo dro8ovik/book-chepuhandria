@@ -3,6 +3,8 @@ import sqlite3
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 
+from .access import Access
+from .participation import Participation
 from .topics import attach_topic, create_topic
 
 
@@ -12,6 +14,8 @@ class Admin:
         self.bot = bot
         self.config = config
         self.messaging = messaging
+        self.access = Access(store)
+        self.participation = Participation(store, bot)
 
     async def authorized(self, message):
         user = message.from_user
@@ -64,7 +68,35 @@ class Admin:
                 await self.delivery_result(message, child)
 
     async def other_command(self, message, child, command, payload):
-        return
+        if command == "/delete":
+            await message.answer("Для удаления профиля и этой темы отправьте /confirm_delete.")
+            return
+        if command == "/confirm_delete":
+            owner = self.store.one("SELECT telegram_id FROM parents WHERE id=?", child["parent_id"])
+            done = await self.participation.delete(child["id"])
+            if done:
+                try:
+                    await self.bot.send_message(owner["telegram_id"], f"Профиль «{child['name']}» удалён.")
+                except TelegramAPIError:
+                    pass
+            else:
+                await message.answer("Удаление ещё не подтверждено. Повторите /confirm_delete.")
+            return
+        if command not in {"/grant", "/extend", "/revoke"}:
+            return
+        parts = payload.split()
+        operation = command[1:]
+        days = None
+        if operation == "revoke" and len(parts) == 1:
+            code = parts[0]
+        elif operation != "revoke" and len(parts) == 2 and parts[1].isascii() and parts[1].isdigit() and len(parts[1]) <= 4:
+            code, raw_days = parts
+            days = int(raw_days)
+        else:
+            await message.answer("Используйте /grant код дни, /extend код дни или /revoke код.")
+            return
+        changed = self.access.change(operation, child["id"], code, days)
+        await message.answer("Доступ обновлён." if changed else "Проверьте код программы, срок и состояние доступа.")
 
     async def delivery_result(self, message, child, text=None):
         if not await self.messaging.to_player(message, child, text):

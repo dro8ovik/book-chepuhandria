@@ -64,6 +64,21 @@ CREATE TABLE IF NOT EXISTS pending_routes (
     chat_id INTEGER PRIMARY KEY,
     message_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entitlements (
+    id INTEGER PRIMARY KEY,
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL CHECK (ends_at > starts_at),
+    revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS current_entitlement
+    ON entitlements(child_id,product_id) WHERE revoked_at IS NULL;
 """
 
 

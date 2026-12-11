@@ -4,6 +4,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .invitations import Invitations
+from .participation import Participation
 from .terms import INTRO, TERMS, TERMS_VERSION
 from .topics import create_topic
 
@@ -20,6 +21,7 @@ class Participant:
         self.bot = bot
         self.config = config
         self.invitations = Invitations(store)
+        self.participation = Participation(store, bot)
 
     async def say(self, chat_id, text, *buttons):
         await self.bot.send_message(chat_id, text, reply_markup=keyboard(*buttons) if buttons else None)
@@ -168,6 +170,21 @@ class Participant:
                 self.store.write("UPDATE parents SET active_child=? WHERE telegram_id=?", child_id, chat_id)
                 await self.say(chat_id, f"Активный профиль: {child['name']} · №{child_id}",
                                ("Мои дети", "children"))
+        elif action == "history":
+            await self.say(chat_id, f"У профиля «{child['name']}» пока нет приключений.",
+                           ("Назад", f"child:{child_id}"))
+        elif action in {"pause", "resume"}:
+            self.participation.set_pause(child_id, action == "pause")
+            await self.profile(chat_id, self.store.owner(chat_id, child_id))
+        elif action == "delete":
+            await self.say(chat_id, f"Отозвать согласие и удалить профиль «{child['name']}» и его тему?",
+                           ("Подтвердить удаление", f"erase:{child_id}"),
+                           ("Отмена", f"child:{child_id}"))
+        elif action == "erase":
+            done = await self.participation.delete(child_id)
+            status = ("Профиль удалён." if done else
+                      "Участие остановлено. Удаление темы ещё не подтверждено. Можно повторить операцию.")
+            await self.say(chat_id, status, ("Мои дети", "children"))
         elif action == "invite":
             await self.invite(chat_id, child_id)
         elif action in {"shared", "separate", "disconnect"}:
@@ -179,6 +196,10 @@ class Participant:
         ident = child["id"]
         binding = self.store.one("SELECT * FROM chat_bindings WHERE child_id=?", ident)
         buttons = []
+        if child["status"] == "active":
+            buttons.append(("Приостановить участие", f"pause:{ident}"))
+        elif child["status"] == "paused":
+            buttons.append(("Возобновить участие", f"resume:{ident}"))
         if child["status"] != "deleting":
             if child["mode"] == "shared" and binding:
                 buttons.append(("Выбрать активным", f"active:{ident}"))
@@ -193,6 +214,11 @@ class Participant:
                 buttons.append(("Участвовать через мой чат", f"shared:{ident}"))
             else:
                 buttons.append(("Участвовать через отдельный аккаунт", f"separate:{ident}"))
+        if child["status"] == "deleting":
+            buttons.append(("Повторить удаление", f"erase:{ident}"))
+        else:
+            buttons.extend((("История приключений", f"history:{ident}"),
+                            ("Отозвать согласие и удалить профиль", f"delete:{ident}")))
         status = {"pending": "ожидает активации", "active": "участвует",
                   "paused": "на паузе", "deleting": "удаляется"}[child["status"]]
         await self.say(chat_id, f"{child['name']} · №{ident}, {child['age']} лет · {status}",
