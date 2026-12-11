@@ -1,0 +1,97 @@
+import sqlite3
+from contextlib import contextmanager
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS parents (
+    id INTEGER PRIMARY KEY,
+    telegram_id INTEGER NOT NULL UNIQUE,
+    welcomed INTEGER NOT NULL DEFAULT 0,
+    active_child INTEGER REFERENCES children(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS children (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER NOT NULL REFERENCES parents(id),
+    name TEXT NOT NULL,
+    age INTEGER NOT NULL CHECK (age BETWEEN 0 AND 17),
+    mode TEXT NOT NULL CHECK (mode IN ('shared', 'separate')),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'active', 'paused', 'deleting'))
+);
+CREATE TABLE IF NOT EXISTS consents (
+    id INTEGER PRIMARY KEY,
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    parent_id INTEGER NOT NULL REFERENCES parents(id),
+    version TEXT NOT NULL,
+    granted_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS registration (
+    parent_id INTEGER PRIMARY KEY REFERENCES parents(id) ON DELETE CASCADE,
+    step TEXT NOT NULL,
+    version TEXT NOT NULL,
+    granted_at INTEGER,
+    name TEXT,
+    age INTEGER
+);
+CREATE TABLE IF NOT EXISTS admin_topics (
+    child_id INTEGER PRIMARY KEY REFERENCES children(id) ON DELETE CASCADE,
+    group_id INTEGER NOT NULL,
+    thread_id INTEGER,
+    state TEXT NOT NULL DEFAULT 'new' CHECK (state IN ('new', 'creating', 'ready')),
+    UNIQUE (group_id, thread_id)
+);
+"""
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("PRAGMA secure_delete = ON")
+        self.db.executescript(SCHEMA)
+
+    @contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        with self.db:
+            yield self.db
+
+    def one(self, sql, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def all(self, sql, *args):
+        return self.db.execute(sql, args).fetchall()
+
+    def write(self, sql, *args):
+        with self.transaction() as db:
+            return db.execute(sql, args).rowcount
+
+    def parent(self, telegram_id):
+        self.write("INSERT OR IGNORE INTO parents(telegram_id) VALUES (?)", telegram_id)
+        return self.one("SELECT * FROM parents WHERE telegram_id=?", telegram_id)
+
+    def owner(self, telegram_id, child_id):
+        return self.one(
+            """SELECT c.*, p.telegram_id FROM children c JOIN parents p ON p.id=c.parent_id
+               WHERE p.telegram_id=? AND c.id=?""", telegram_id, child_id,
+        )
+
+    def register(self, parent_id, mode, group_id):
+        with self.transaction() as db:
+            draft = db.execute(
+                "SELECT * FROM registration WHERE parent_id=? AND step='mode'", (parent_id,),
+            ).fetchone()
+            if not draft:
+                return None
+            child_id = db.execute(
+                "INSERT INTO children(parent_id,name,age,mode) VALUES (?,?,?,?)",
+                (parent_id, draft["name"], draft["age"], mode),
+            ).lastrowid
+            db.execute(
+                "INSERT INTO consents(child_id,parent_id,version,granted_at) VALUES (?,?,?,?)",
+                (child_id, parent_id, draft["version"], draft["granted_at"]),
+            )
+            db.execute("INSERT INTO admin_topics(child_id,group_id) VALUES (?,?)", (child_id, group_id))
+            db.execute("DELETE FROM registration WHERE parent_id=?", (parent_id,))
+            return child_id
