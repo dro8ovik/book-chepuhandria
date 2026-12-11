@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local bot settings and database
+.env.*
+!.env.example
+*.sqlite*
+*.db*
