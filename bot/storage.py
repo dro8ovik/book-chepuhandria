@@ -85,6 +85,18 @@ CREATE INDEX IF NOT EXISTS processed_updates_expiry ON processed_updates(expires
 CREATE TABLE IF NOT EXISTS pressed_actions (
     fingerprint TEXT PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS child_welcomes (
+    child_id INTEGER PRIMARY KEY REFERENCES children(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS topic_titles (
+    child_id INTEGER PRIMARY KEY REFERENCES admin_topics(child_id) ON DELETE CASCADE,
+    title TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS consent_requests (
+    child_id INTEGER PRIMARY KEY REFERENCES children(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    version TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
@@ -151,12 +163,12 @@ class Store:
                WHERE p.telegram_id=? AND c.id=?""", telegram_id, child_id,
         )
 
-    def register(self, parent_id, mode, group_id, nonce=""):
+    def register(self, parent_id, mode, group_id, nonce="", *, version=None):
         with self.transaction() as db:
             draft = db.execute(
                 "SELECT * FROM registration WHERE parent_id=? AND step='mode' AND nonce=?", (parent_id, nonce),
             ).fetchone()
-            if not draft:
+            if not draft or (version is not None and draft["version"] != version):
                 return None
             child_id = db.execute(
                 "INSERT INTO children(parent_id,name,age,mode) VALUES (?,?,?,?)",

@@ -5,13 +5,14 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import ErrorEvent
+from aiogram.types import ErrorEvent, Message
 
 from .admin import Admin
 from .config import Config
 from .messaging import Messaging
 from .participant import Participant
 from .storage import Store
+from .topics import sync_topic_titles
 
 log = logging.getLogger("chepuhandria")
 
@@ -19,6 +20,7 @@ log = logging.getLogger("chepuhandria")
 ONE_USE_ACTIONS = {
     "add", "cancel", "consent", "mode", "approve", "reject", "active", "pause", "resume",
     "delete", "erase", "keep", "invite", "shared", "separate", "disconnect", "route",
+    "renew", "renew_yes", "renew_no",
 }
 
 
@@ -75,7 +77,7 @@ def dispatcher(store, bot, config):
         if query.data.startswith("route:"):
             await messaging.choose(query.from_user.id, query.data)
         else:
-            await ui.callback(query.from_user.id, query.data)
+            await ui.callback(query.from_user.id, query.data, query.message if isinstance(query.message, Message) else None)
 
     @private.message()
     async def player(message):
@@ -97,11 +99,12 @@ async def main():
     async with Bot(config.token) as bot:
         group = await bot.get_chat(config.group)
         member = await bot.get_chat_member(config.group, bot.id)
-        if (not group.is_forum or member.status != ChatMemberStatus.ADMINISTRATOR
+        if (not group.is_forum or group.username or group.active_usernames or member.status != ChatMemberStatus.ADMINISTRATOR
                 or not member.can_manage_topics or not member.can_delete_messages):
-            raise ValueError("Штаб должен быть форумом. Боту нужны Manage Topics и Delete Messages.")
+            raise ValueError("Штаб должен быть закрытой группой с темами. Боту нужны Manage Topics и Delete Messages.")
         store = Store(config.database)
         try:
+            await sync_topic_titles(store, bot, config.group)
             await dispatcher(store, bot, config).start_polling(
                 bot, handle_as_tasks=False, close_bot_session=False,
             )

@@ -1,14 +1,21 @@
 from enum import Enum
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import ReplyParameters
 
-SUPPORTED = {"text", "photo", "video", "voice"}
+from .terms import consent_allows_play
+from .welcome import remember
+
+SUPPORTED = {"text", "photo", "video", "voice", "video_note"}
 
 
 class Delivery(Enum):
     SENT = "sent"
     UNAVAILABLE = "unavailable"
+    CONSENT = "consent"
+    PENDING = "pending"
+    PAUSED = "paused"
+    DISCONNECTED = "disconnected"
+    UNSUPPORTED = "unsupported"
     REJECTED = "rejected"
     UNKNOWN = "unknown"
     LABEL_FAILED = "label_failed"
@@ -26,6 +33,8 @@ class Messaging:
         self.ui = participant
 
     def route(self, chat, child_id):
+        if not consent_allows_play(self.store, child_id):
+            return None
         return self.store.one(
             """SELECT c.*, b.telegram_id, t.thread_id FROM chat_bindings b
                JOIN children c ON b.child_id=c.id JOIN admin_topics t ON t.child_id=c.id
@@ -35,12 +44,12 @@ class Messaging:
         )
 
     def remember(self, chat, message, child):
-        self.store.write("INSERT INTO message_routes VALUES (?,?,?)", chat, message, child)
+        remember(self.store, chat, message, child)
 
     async def from_player(self, message):
         chat = message.chat.id
         if message.content_type not in SUPPORTED:
-            await self.ui.say(chat, "Можно отправить текст, фото, видео или голосовое сообщение.")
+            await self.ui.say(chat, "Можно отправить текст, фото, видео, голосовое или видеокружок.")
             return
         reply = message.reply_to_message
         if reply:
@@ -52,11 +61,11 @@ class Messaging:
                 if route:
                     await self.copy_to_staff(chat, message.message_id, route)
                 else:
-                    await self.ui.say(chat, "Переписка по этому профилю сейчас недоступна.")
+                    await self.explain_unavailable(chat, previous["child_id"])
                 return
 
         candidates = self.store.all(
-            """SELECT c.id,c.name,c.status,b.mode,p.active_child FROM chat_bindings b
+            """SELECT c.id,c.name,c.age,c.status,b.mode,p.active_child FROM chat_bindings b
                JOIN children c ON b.child_id=c.id JOIN parents p ON p.id=c.parent_id
                WHERE b.telegram_id=? AND c.status<>'deleting' ORDER BY c.id""", chat,
         )
@@ -66,27 +75,46 @@ class Messaging:
         chosen = next((c for c in candidates if c["id"] == c["active_child"]), None)
         if len(candidates) == 1 and candidates[0]["mode"] == "separate":
             chosen = candidates[0]
-        if reply and reply.from_user and reply.from_user.is_bot:
+        elif reply and reply.from_user and reply.from_user.is_bot:
             chosen = None
         if chosen is not None:
             route = self.route(chat, chosen["id"])
             if route:
                 await self.copy_to_staff(chat, message.message_id, route)
                 return
-            await self.ui.say(chat, "Переписка недоступна. Проверьте состояние профиля в меню.")
+            await self.explain_unavailable(chat, chosen["id"])
             return
 
         eligible = [c for c in candidates if self.route(chat, c["id"])]
         if not eligible:
-            await self.ui.say(chat, "Переписка станет доступна после активации участия.")
+            reasons = {c["status"] for c in candidates}
+            if len(reasons) == 1:
+                await self.explain_unavailable(chat, candidates[0]["id"])
+            else:
+                await self.ui.say(chat, "Сейчас ни один из ваших профилей не может отправлять сообщения: "
+                                  "участие ещё не началось или поставлено на паузу.")
             return
         self.store.write(
             """INSERT INTO pending_routes VALUES (?,?) ON CONFLICT(chat_id)
                DO UPDATE SET message_id=excluded.message_id""", chat, message.message_id,
         )
         await self.ui.say(chat, "Для какого ребёнка отправить последнее сообщение?",
-                          *((f"{c['name']} · №{c['id']}", f"route:{message.message_id}:{c['id']}")
+                          *((f"{c['name']} · {c['age']} лет", f"route:{message.message_id}:{c['id']}")
                             for c in eligible))
+
+    async def explain_unavailable(self, chat, child_id):
+        state = self.store.one(
+            """SELECT c.status FROM children c JOIN chat_bindings b ON b.child_id=c.id
+               WHERE c.id=? AND b.telegram_id=?""", child_id, chat,
+        )
+        texts = {
+            "pending": "Участие ещё не началось. Кот напишет, когда всё будет готово.",
+            "paused": "Участие сейчас на паузе.",
+            "deleting": "Переписка по этому профилю закрыта.",
+            "active": ("Организаторы ещё готовят чат для переписки." if consent_allows_play(self.store, child_id)
+                       else "Перед продолжением нужно обновить согласие в меню родителя."),
+        }
+        await self.ui.say(chat, texts[state["status"]] if state else "Аккаунт больше не связан с этой перепиской.")
 
     async def choose(self, chat, data):
         parts = data.split(":")
@@ -102,7 +130,7 @@ class Messaging:
     async def copy_to_staff(self, chat, message_id, route):
         try:
             copied = await self.bot.copy_message(
-                self.config.group, chat, message_id, message_thread_id=route["thread_id"],
+                self.config.group, chat, message_id, message_thread_id=route["thread_id"], protect_content=True,
             )
         except REJECTED:
             await self.ui.say(chat, "Telegram отклонил отправку в штаб. Сообщение не доставлено.")
@@ -114,29 +142,32 @@ class Messaging:
         self.remember(self.config.group, copied.message_id, route["id"])
 
     async def to_player(self, message, child, text=None):
-        route = self.route(child["telegram_id"], child["id"]) if child["telegram_id"] is not None else None
+        status = {"pending": Delivery.PENDING, "paused": Delivery.PAUSED, "deleting": Delivery.UNAVAILABLE}
+        if child["status"] in status:
+            return status[child["status"]]
+        if child["telegram_id"] is None:
+            return Delivery.DISCONNECTED
+        if not consent_allows_play(self.store, child["id"]):
+            return Delivery.CONSENT
+        route = self.route(child["telegram_id"], child["id"])
         if not route:
             return Delivery.UNAVAILABLE
         chat = route["telegram_id"]
         if text is None and message.content_type not in SUPPORTED:
-            return Delivery.UNAVAILABLE
-        try:
-            label = await self.bot.send_message(chat, f"Ответ Чёрного Кота для «{route['name']}» · №{route['id']}")
-        except REJECTED:
-            return Delivery.LABEL_FAILED
-        except TelegramAPIError:
-            return Delivery.LABEL_UNKNOWN
-        self.remember(chat, label.message_id, route["id"])
+            return Delivery.UNSUPPORTED
+        if route["mode"] == "shared":
+            try:
+                label = await self.bot.send_message(chat, f"Для {route['name']} · {route['age']} лет")
+            except REJECTED:
+                return Delivery.LABEL_FAILED
+            except TelegramAPIError:
+                return Delivery.LABEL_UNKNOWN
+            self.remember(chat, label.message_id, route["id"])
         try:
             if text is None:
-                answer = await self.bot.copy_message(
-                    chat, message.chat.id, message.message_id,
-                    reply_parameters=ReplyParameters(message_id=label.message_id),
-                )
+                answer = await self.bot.copy_message(chat, message.chat.id, message.message_id)
             else:
-                answer = await self.bot.send_message(
-                    chat, text, reply_parameters=ReplyParameters(message_id=label.message_id),
-                )
+                answer = await self.bot.send_message(chat, text)
         except REJECTED:
             return Delivery.REJECTED
         except TelegramAPIError:

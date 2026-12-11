@@ -6,7 +6,8 @@ from aiogram.exceptions import TelegramAPIError
 from .access import Access
 from .messaging import Delivery
 from .participation import DELETE_TTL_MINUTES, Participation
-from .topics import attach_topic, create_topic
+from .topics import attach_topic, create_topic, sync_topic_titles
+from .welcome import welcome_child
 
 
 class Admin:
@@ -29,10 +30,21 @@ class Admin:
             return False
         return member.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
 
+    @staticmethod
+    def authorized_command(verb):
+        return verb.split("@", 1)[0] in {
+            "/activate", "/send", "/delete", "/confirm_delete", "/grant", "/extend",
+            "/revoke", "/attach_topic", "/retry_topic",
+        }
+
     async def handle(self, message):
-        if not await self.authorized(message):
-            return
         verb, _, payload = (message.text or "").partition(" ")
+        if not self.authorized_command(verb) and not message.reply_to_message:
+            return
+        if not await self.authorized(message):
+            if self.authorized_command(verb) and message.chat.id == self.config.group:
+                await message.answer("Эта команда доступна только уполномоченным администраторам.")
+            return
         if "@" in verb and verb.startswith("/") and verb.split("@", 1)[1].casefold() != (await self.bot.me()).username.casefold():
             return
         command = verb.split("@", 1)[0]
@@ -52,7 +64,11 @@ class Admin:
             updated = self.store.write(
                 "UPDATE children SET status='active' WHERE id=? AND status='pending'", child["id"],
             )
-            await message.answer("Участие активировано." if updated else "Активация сейчас недоступна.")
+            if updated or child["status"] == "active":
+                await welcome_child(self.store, self.bot, self.config, child["id"])
+            await message.answer("Участие началось." if updated else
+                                 "Участие уже началось." if child["status"] == "active" else
+                                 "Сейчас начать участие нельзя. Проверьте состояние профиля.")
             if updated:
                 parent = self.store.one("SELECT telegram_id FROM parents WHERE id=?", child["parent_id"])
                 try:
@@ -112,7 +128,12 @@ class Admin:
     async def delivery_result(self, message, child, text=None):
         result = await self.messaging.to_player(message, child, text)
         statuses = {
-            Delivery.UNAVAILABLE: "Сообщение не отправлено. Проверьте участие, подключение и тип сообщения.",
+            Delivery.CONSENT: "Сообщение не отправлено. Родителю нужно обновить согласие.",
+            Delivery.PENDING: "Сообщение не отправлено. Сначала начните участие командой /activate.",
+            Delivery.PAUSED: "Сообщение не отправлено. Участие на паузе.",
+            Delivery.DISCONNECTED: "Сообщение не отправлено. Аккаунт ребёнка пока не подключён.",
+            Delivery.UNSUPPORTED: "Можно отправить текст, фото, видео, голосовое или видеокружок.",
+            Delivery.UNAVAILABLE: "Переписка для этого профиля закрыта.",
             Delivery.REJECTED: "Telegram отклонил отправку ответа. Ответ не доставлен.",
             Delivery.UNKNOWN: "Результат отправки ответа неизвестен. Ответ мог дойти. Бот не отправит его повторно.",
             Delivery.LABEL_FAILED: "Telegram отклонил отправку отметки профиля. Ответ не отправлен.",
@@ -134,4 +155,6 @@ class Admin:
                 ready = attach_topic(self.store, child, self.config.group, thread)
             except sqlite3.IntegrityError:
                 ready = False
+        if ready and command == "/attach_topic":
+            await sync_topic_titles(self.store, self.bot, self.config.group)
         await message.answer("Тема привязана." if ready else "Привязка темы недоступна.")
