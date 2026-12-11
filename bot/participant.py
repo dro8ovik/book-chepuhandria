@@ -5,7 +5,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .invitations import Invitations
-from .participation import Participation
+from .participation import DELETE_TTL_MINUTES, Participation
 from .terms import INTRO, TERMS, TERMS_VERSION
 from .topics import create_topic
 
@@ -166,6 +166,22 @@ class Participant:
             else:
                 await self.say(chat_id, "Заявка недоступна.")
             return
+        if action == "erase":
+            done = await self.participation.confirm_delete(chat_id, token=value)
+            if done is None:
+                status = "Подтверждение недействительно. Откройте профиль и запросите удаление заново."
+            elif done:
+                status = "Профиль удалён."
+            else:
+                status = "Участие остановлено. Удаление темы ещё не подтверждено. Запросите удаление заново."
+            await self.say(chat_id, status, ("Мои дети", "children"))
+            return
+        if action == "keep":
+            child_id = self.participation.cancel_delete(chat_id, value)
+            child = self.store.owner(chat_id, child_id) if child_id is not None else None
+            if child:
+                await self.profile(chat_id, child)
+            return
         if len(value) > 18 or not value.isascii() or not value.isdecimal():
             return
         child_id = int(value)
@@ -186,14 +202,12 @@ class Participant:
             self.participation.set_pause(child_id, action == "pause")
             await self.profile(chat_id, self.store.owner(chat_id, child_id))
         elif action == "delete":
-            await self.say(chat_id, f"Отозвать согласие и удалить профиль «{child['name']}» и его тему?",
-                           ("Подтвердить удаление", f"erase:{child_id}"),
-                           ("Отмена", f"child:{child_id}"))
-        elif action == "erase":
-            done = await self.participation.delete(child_id)
-            status = ("Профиль удалён." if done else
-                      "Участие остановлено. Удаление темы ещё не подтверждено. Можно повторить операцию.")
-            await self.say(chat_id, status, ("Мои дети", "children"))
+            token = self.participation.request_delete(child_id, chat_id)
+            if token:
+                await self.say(chat_id, f"Отозвать согласие и удалить профиль «{child['name']}» и его тему? "
+                               f"Подтверждение действует {DELETE_TTL_MINUTES} мин.",
+                               ("Подтвердить удаление", f"erase:{token}"),
+                               ("Отмена", f"keep:{token}"))
         elif action == "invite":
             await self.invite(chat_id, child_id)
         elif action in {"shared", "separate", "disconnect"}:
@@ -224,7 +238,7 @@ class Participant:
             else:
                 buttons.append(("Участвовать через отдельный аккаунт", f"separate:{ident}"))
         if child["status"] == "deleting":
-            buttons.append(("Повторить удаление", f"erase:{ident}"))
+            buttons.append(("Повторить удаление", f"delete:{ident}"))
         else:
             buttons.extend((("История приключений", f"history:{ident}"),
                             ("Отозвать согласие и удалить профиль", f"delete:{ident}")))

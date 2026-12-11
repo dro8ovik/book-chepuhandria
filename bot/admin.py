@@ -4,7 +4,8 @@ from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 
 from .access import Access
-from .participation import Participation
+from .messaging import Delivery
+from .participation import DELETE_TTL_MINUTES, Participation
 from .topics import attach_topic, create_topic
 
 
@@ -75,18 +76,22 @@ class Admin:
 
     async def other_command(self, message, child, command, payload):
         if command == "/delete":
-            await message.answer("Для удаления профиля и этой темы отправьте /confirm_delete.")
+            self.participation.request_delete(child["id"], message.from_user.id, staff=True)
+            await message.answer(f"Для удаления отправьте /confirm_delete в этой теме "
+                                 f"в течение {DELETE_TTL_MINUTES} мин. с того же аккаунта.")
             return
         if command == "/confirm_delete":
             owner = self.store.one("SELECT telegram_id FROM parents WHERE id=?", child["parent_id"])
-            done = await self.participation.delete(child["id"])
-            if done:
+            done = await self.participation.confirm_delete(message.from_user.id, staff_child=child["id"])
+            if done is None:
+                await message.answer("Нет действующего запроса. Сначала отправьте /delete в этой теме.")
+            elif done:
                 try:
                     await self.bot.send_message(owner["telegram_id"], f"Профиль «{child['name']}» удалён.")
                 except TelegramAPIError:
                     pass
             else:
-                await message.answer("Удаление ещё не подтверждено. Повторите /confirm_delete.")
+                await message.answer("Удаление темы ещё не подтверждено. Для новой попытки отправьте /delete и подтвердите.")
             return
         if command not in {"/grant", "/extend", "/revoke"}:
             return
@@ -105,8 +110,16 @@ class Admin:
         await message.answer("Доступ обновлён." if changed else "Проверьте код программы, срок и состояние доступа.")
 
     async def delivery_result(self, message, child, text=None):
-        if not await self.messaging.to_player(message, child, text):
-            await message.answer("Доставка не подтверждена. Проверьте участие, подключение и тип сообщения.")
+        result = await self.messaging.to_player(message, child, text)
+        statuses = {
+            Delivery.UNAVAILABLE: "Сообщение не отправлено. Проверьте участие, подключение и тип сообщения.",
+            Delivery.REJECTED: "Telegram отклонил отправку ответа. Ответ не доставлен.",
+            Delivery.UNKNOWN: "Результат отправки ответа неизвестен. Ответ мог дойти. Бот не отправит его повторно.",
+            Delivery.LABEL_FAILED: "Telegram отклонил отправку отметки профиля. Ответ не отправлен.",
+            Delivery.LABEL_UNKNOWN: "Отметка профиля могла дойти. Ответ не отправлен. Автоматического повтора не будет.",
+        }
+        if result != Delivery.SENT:
+            await message.answer(statuses[result])
 
     async def recover_topic(self, message, thread, command, payload):
         if len(payload) > 18 or not payload.isascii() or not payload.isdecimal():

@@ -1,4 +1,6 @@
+import hashlib
 import sqlite3
+import time
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -65,6 +67,24 @@ CREATE TABLE IF NOT EXISTS pending_routes (
     chat_id INTEGER PRIMARY KEY,
     message_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS delete_requests (
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('parent', 'staff')),
+    token TEXT NOT NULL UNIQUE,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY(child_id, actor_id, channel)
+);
+CREATE TABLE IF NOT EXISTS processed_updates (
+    bot_id INTEGER NOT NULL,
+    update_id INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY(bot_id, update_id)
+);
+CREATE INDEX IF NOT EXISTS processed_updates_expiry ON processed_updates(expires_at);
+CREATE TABLE IF NOT EXISTS pressed_actions (
+    fingerprint TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
@@ -106,6 +126,20 @@ class Store:
     def write(self, sql, *args):
         with self.transaction() as db:
             return db.execute(sql, args).rowcount
+
+    def claim_update(self, bot_id, update_id):
+        now = int(time.time())
+        with self.transaction() as db:
+            db.execute("DELETE FROM processed_updates WHERE expires_at<=?", (now,))
+            return bool(db.execute(
+                "INSERT OR IGNORE INTO processed_updates VALUES (?,?,?)",
+                (bot_id, update_id, now + 172800),
+            ).rowcount)
+
+    def claim_action(self, bot_id, chat_id, prompt_id, data):
+        key = f"{bot_id}:{chat_id}:{prompt_id}:{data}"
+        fingerprint = hashlib.sha256(key.encode()).hexdigest()
+        return bool(self.write("INSERT OR IGNORE INTO pressed_actions VALUES (?)", fingerprint))
 
     def parent(self, telegram_id):
         self.write("INSERT OR IGNORE INTO parents(telegram_id) VALUES (?)", telegram_id)

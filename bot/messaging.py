@@ -1,7 +1,21 @@
-from aiogram.exceptions import TelegramAPIError
+from enum import Enum
+
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import ReplyParameters
 
 SUPPORTED = {"text", "photo", "video", "voice"}
+
+
+class Delivery(Enum):
+    SENT = "sent"
+    UNAVAILABLE = "unavailable"
+    REJECTED = "rejected"
+    UNKNOWN = "unknown"
+    LABEL_FAILED = "label_failed"
+    LABEL_UNKNOWN = "label_unknown"
+
+
+REJECTED = (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter)
 
 
 class Messaging:
@@ -90,21 +104,30 @@ class Messaging:
             copied = await self.bot.copy_message(
                 self.config.group, chat, message_id, message_thread_id=route["thread_id"],
             )
+        except REJECTED:
+            await self.ui.say(chat, "Telegram отклонил отправку в штаб. Сообщение не доставлено.")
+            return
         except TelegramAPIError:
-            await self.ui.say(chat, "Доставка в штаб не подтверждена.")
+            await self.ui.say(chat, "Результат отправки в штаб неизвестен. Сообщение могло дойти. "
+                              "Бот не будет отправлять его повторно.")
             return
         self.remember(self.config.group, copied.message_id, route["id"])
 
     async def to_player(self, message, child, text=None):
         route = self.route(child["telegram_id"], child["id"]) if child["telegram_id"] is not None else None
         if not route:
-            return False
+            return Delivery.UNAVAILABLE
         chat = route["telegram_id"]
         if text is None and message.content_type not in SUPPORTED:
-            return False
+            return Delivery.UNAVAILABLE
         try:
             label = await self.bot.send_message(chat, f"Ответ Чёрного Кота для «{route['name']}» · №{route['id']}")
-            self.remember(chat, label.message_id, route["id"])
+        except REJECTED:
+            return Delivery.LABEL_FAILED
+        except TelegramAPIError:
+            return Delivery.LABEL_UNKNOWN
+        self.remember(chat, label.message_id, route["id"])
+        try:
             if text is None:
                 answer = await self.bot.copy_message(
                     chat, message.chat.id, message.message_id,
@@ -114,7 +137,9 @@ class Messaging:
                 answer = await self.bot.send_message(
                     chat, text, reply_parameters=ReplyParameters(message_id=label.message_id),
                 )
+        except REJECTED:
+            return Delivery.REJECTED
         except TelegramAPIError:
-            return False
+            return Delivery.UNKNOWN
         self.remember(chat, answer.message_id, route["id"])
-        return True
+        return Delivery.SENT

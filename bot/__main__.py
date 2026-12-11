@@ -16,11 +16,35 @@ from .storage import Store
 log = logging.getLogger("chepuhandria")
 
 
+ONE_USE_ACTIONS = {
+    "add", "cancel", "consent", "mode", "approve", "reject", "active", "pause", "resume",
+    "delete", "erase", "keep", "invite", "shared", "separate", "disconnect", "route",
+}
+
+
+async def acknowledge(query, text=None):
+    try:
+        if text:
+            await query.answer(text)
+        else:
+            await query.answer()
+    except TelegramAPIError:
+        # A failed spinner acknowledgement does not affect the durable action.
+        return
+
+
 def dispatcher(store, bot, config):
     ui = Participant(store, bot, config)
     messaging = Messaging(store, bot, config, ui)
     admin = Admin(store, bot, config, messaging)
     dp = Dispatcher(disable_fsm=True)
+
+    @dp.update.outer_middleware()
+    async def process_update_once(handler, update, data):
+        if not store.claim_update(bot.id, update.update_id):
+            return
+        return await handler(update, data)
+
     router = Router()
     router.message.register(admin.handle, F.chat.id == config.group)
     private = Router()
@@ -42,7 +66,12 @@ def dispatcher(store, bot, config):
 
     @private.callback_query(F.data)
     async def callback(query):
-        await query.answer()
+        if query.data.partition(":")[0] in ONE_USE_ACTIONS and not store.claim_action(
+            bot.id, query.from_user.id, query.message.message_id, query.data,
+        ):
+            await acknowledge(query, "Эта кнопка уже использована. Откройте актуальное меню.")
+            return
+        await acknowledge(query)
         if query.data.startswith("route:"):
             await messaging.choose(query.from_user.id, query.data)
         else:

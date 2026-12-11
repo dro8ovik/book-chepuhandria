@@ -92,3 +92,39 @@ async def test_admin_cannot_reply_to_message_from_another_topic(store):
     bot.copy_message.assert_not_awaited()
     await admin.handle(staff(101, None, reply=NS(message_thread_id=101, message_id=123), media="photo"))
     assert bot.copy_message.await_args.args == (10, -100, 55)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uncertain", [True, False])
+async def test_incoming_delivery_distinguishes_unknown_and_rejection(store, uncertain):
+    from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+    from aiogram.methods import CopyMessage
+
+    bot, _, messaging, _, _, _ = setup(store)
+    store.write("UPDATE children SET status='active'")
+    error_type = TelegramNetworkError if uncertain else TelegramBadRequest
+    bot.copy_message.side_effect = error_type(CopyMessage(chat_id=-100, from_chat_id=10, message_id=44), "test")
+    await messaging.from_player(private())
+    bot.copy_message.assert_awaited_once()
+    notice = bot.send_message.await_args.args[1]
+    assert ("неизвестен" in notice) if uncertain else ("отклонил" in notice)
+    assert store.one("SELECT * FROM message_routes") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_fails", [True, False])
+async def test_outbound_timeout_is_not_retried(store, header_fails):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import SendMessage
+
+    bot, _, _, admin, _, _ = setup(store)
+    store.write("UPDATE children SET status='active'")
+    bot.get_chat_member.return_value = NS(status="administrator")
+    error = TelegramNetworkError(SendMessage(chat_id=10, text="test"), "timeout")
+    bot.send_message.side_effect = [error] if header_fails else [NS(message_id=501), error]
+    command = staff(101, "/send Привет")
+    await admin.handle(command)
+    assert bot.send_message.await_count == (1 if header_fails else 2)
+    notice = command.answer.await_args.args[0]
+    assert ("Ответ не отправлен" in notice) if header_fails else ("Результат отправки ответа неизвестен" in notice)
+    assert "повтор" in notice
