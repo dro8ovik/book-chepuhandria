@@ -244,8 +244,12 @@ class Enrollment:
                     or self.missing(run) or not self.all_eligible(run) or mode not in ("shared", "separate")
                     or (run["kind"] == "family" and mode != "shared")):
                 return False
-            db.execute("UPDATE adventure_runs SET status='ready',mode=?,permitted_at=? WHERE id=?",
-                       (mode, int(self.service.clock()), ident))
+            choices = [r["answer"] for r in self.store.all(
+                "SELECT answer FROM adventure_answers WHERE run_id=? AND question_key='_reading_mode'", ident,
+            )]
+            reading = ("familiar" if all(choice == "1" for choice in choices) else "together") if choices else run["reading"]
+            db.execute("UPDATE adventure_runs SET status='ready',mode=?,permitted_at=?,reading=? WHERE id=?",
+                       (mode, int(self.service.clock()), reading, ident))
             return True
 
     def delete(self, owner, ident, stamp):
