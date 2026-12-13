@@ -115,13 +115,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS current_entitlement
 """
 
 
+SCHEMA_VERSION = 1
+TWO_BOT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS bot_identities (
+    role TEXT PRIMARY KEY CHECK (role IN ('parent', 'game')),
+    bot_id INTEGER NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS game_topics (
+    group_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    bot_id INTEGER NOT NULL REFERENCES bot_identities(bot_id),
+    notice_state TEXT NOT NULL CHECK (notice_state IN ('posting', 'sent', 'pinned')),
+    notice_message_id INTEGER,
+    CHECK ((notice_state='posting') = (notice_message_id IS NULL)),
+    PRIMARY KEY(group_id, thread_id)
+);
+"""
+
+
 class Store:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA secure_delete = ON")
-        self.db.executescript(SCHEMA)
+        try:
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError("База создана более новой версией бота.")
+            if version == 0:
+                self.db.executescript(
+                    "BEGIN IMMEDIATE;\n" + SCHEMA + TWO_BOT_SCHEMA
+                    + f"\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                )
+        except Exception:
+            self.db.close()
+            raise
 
     @contextmanager
     def transaction(self):
@@ -152,6 +181,20 @@ class Store:
         key = f"{bot_id}:{chat_id}:{prompt_id}:{data}"
         fingerprint = hashlib.sha256(key.encode()).hexdigest()
         return bool(self.write("INSERT OR IGNORE INTO pressed_actions VALUES (?)", fingerprint))
+
+    def bind_bots(self, parent_id, game_id=None):
+        identities = {"parent": parent_id}
+        if game_id is not None:
+            if game_id == parent_id:
+                raise ValueError("Для родительского и игрового ботов нужны разные токены.")
+            identities["game"] = game_id
+        with self.transaction() as db:
+            for role, bot_id in identities.items():
+                bound = self.one("SELECT role, bot_id FROM bot_identities WHERE role=? OR bot_id=?", role, bot_id)
+                if bound and (bound["role"], bound["bot_id"]) != (role, bot_id):
+                    raise ValueError("Этот бот не соответствует роли, записанной в базе.")
+                if not bound:
+                    db.execute("INSERT INTO bot_identities VALUES (?,?)", (role, bot_id))
 
     def parent(self, telegram_id):
         self.write("INSERT OR IGNORE INTO parents(telegram_id) VALUES (?)", telegram_id)

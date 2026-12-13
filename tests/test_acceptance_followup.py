@@ -138,11 +138,12 @@ async def test_renewed_consent_explicit_and_old_consent_preserved(store):
 @pytest.mark.asyncio
 async def test_additive_migration_and_existing_topic_rename(store):
     bot, _, messaging, _, first, second = setup(store)
-    old_tables = ("child_welcomes", "topic_titles", "consent_requests")
+    old_tables = ("child_welcomes", "topic_titles", "consent_requests", "game_topics", "bot_identities")
     messaging.remember(-100, 250, first)
     store.write("UPDATE children SET status='active' WHERE id=?", first)
     for table in old_tables:
         store.write(f"DROP TABLE {table}")
+    store.write("PRAGMA user_version = 0")
     with sqlite3.connect(":memory:") as snapshot:
         store.db.backup(snapshot)
         old_profile = snapshot.execute("SELECT * FROM children ORDER BY id").fetchall()

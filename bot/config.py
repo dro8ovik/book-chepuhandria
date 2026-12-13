@@ -11,6 +11,7 @@ class Config:
     admins: frozenset[int]
     database: str = "chepuhandria.sqlite3"
     video: str = ""
+    game_token: str = field(default="", repr=False)
 
     @classmethod
     def from_environment(cls):
@@ -28,4 +29,4 @@ class Config:
         except (KeyError, ValueError):
             raise ValueError("Проверьте BOT_TOKEN, ADMIN_GROUP_ID и ADMIN_USER_ID.") from None
         return cls(token, group, admins, os.getenv("DATABASE_PATH", "chepuhandria.sqlite3"),
-                   os.getenv("INTRO_VIDEO_FILE_ID", ""))
+                   os.getenv("INTRO_VIDEO_FILE_ID", ""), os.getenv("GAME_BOT_TOKEN", "").strip())

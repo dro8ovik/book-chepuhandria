@@ -151,6 +151,9 @@ class Admin:
         else:
             if not thread:
                 return
+            if self.store.one("SELECT 1 FROM game_topics WHERE group_id=? AND thread_id=?", self.config.group, thread):
+                await message.answer("Эта тема подготовлена для игрового бота.")
+                return
             try:
                 ready = attach_topic(self.store, child, self.config.group, thread)
             except sqlite3.IntegrityError:

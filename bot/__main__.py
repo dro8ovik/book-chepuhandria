@@ -1,14 +1,16 @@
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import ErrorEvent, Message
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, ErrorEvent, Message
 
 from .admin import Admin
 from .config import Config
+from .game_staff import GameStaff
 from .messaging import Messaging
 from .participant import Participant
 from .storage import Store
@@ -35,19 +37,27 @@ async def acknowledge(query, text=None):
         return
 
 
-def dispatcher(store, bot, config):
+def dispatcher(store, bot, config, game_bot=None):
     ui = Participant(store, bot, config)
     messaging = Messaging(store, bot, config, ui)
     admin = Admin(store, bot, config, messaging)
     dp = Dispatcher(disable_fsm=True)
+    bot_ids = {bot.id} if game_bot is None else {bot.id, game_bot.id}
 
     @dp.update.outer_middleware()
     async def process_update_once(handler, update, data):
-        if not store.claim_update(bot.id, update.update_id):
+        incoming_bot = data["bot"]
+        if incoming_bot.id not in bot_ids or not store.claim_update(incoming_bot.id, update.update_id):
             return
         return await handler(update, data)
 
-    router = Router()
+    async def is_parent(event, bot: Bot):
+        return bot.id == parent_id
+
+    parent_id = bot.id
+    router = Router(name="parent")
+    router.message.filter(is_parent)
+    router.callback_query.filter(is_parent)
     router.message.register(admin.handle, F.chat.id == config.group)
     private = Router()
     private.message.filter(F.chat.type == "private", F.from_user.id == F.chat.id)
@@ -91,22 +101,54 @@ def dispatcher(store, bot, config):
 
     router.include_router(private)
     dp.include_router(router)
+    if game_bot is not None:
+        game_router = Router(name="game")
+        game_id = game_bot.id
+
+        async def is_game(event, bot: Bot):
+            return bot.id == game_id
+
+        game_router.message.filter(is_game, F.chat.id == config.group)
+        game_router.message.register(GameStaff(store, game_bot, config).prepare_topic,
+                                     Command("prepare_game_topic"))
+        dp.include_router(game_router)
     return dp
+
+
+async def check_staff_access(bot, group_id, *, game=False):
+    group = await bot.get_chat(group_id)
+    member = await bot.get_chat_member(group_id, bot.id)
+    if not group.is_forum or group.username or group.active_usernames:
+        raise ValueError("Штаб должен быть закрытой группой с темами.")
+    if (member.status != ChatMemberStatus.ADMINISTRATOR or not member.can_manage_topics
+            or not member.can_delete_messages or (game and not member.can_pin_messages)):
+        extra = " и Pin Messages" if game else ""
+        role = "Игровому боту" if game else "Родительскому боту"
+        raise ValueError(f"{role} в штабе нужны Manage Topics, Delete Messages{extra}.")
 
 
 async def main():
     config = Config.from_environment()
-    async with Bot(config.token) as bot:
-        group = await bot.get_chat(config.group)
-        member = await bot.get_chat_member(config.group, bot.id)
-        if (not group.is_forum or group.username or group.active_usernames or member.status != ChatMemberStatus.ADMINISTRATOR
-                or not member.can_manage_topics or not member.can_delete_messages):
-            raise ValueError("Штаб должен быть закрытой группой с темами. Боту нужны Manage Topics и Delete Messages.")
+    async with AsyncExitStack() as sessions:
+        parent = await sessions.enter_async_context(Bot(config.token))
+        game = await sessions.enter_async_context(Bot(config.game_token)) if config.game_token else None
+        if game is not None and parent.id == game.id:
+            raise ValueError("Для родительского и игрового ботов нужны разные токены.")
+        await check_staff_access(parent, config.group)
+        if game is not None:
+            await check_staff_access(game, config.group, game=True)
         store = Store(config.database)
         try:
-            await sync_topic_titles(store, bot, config.group)
-            await dispatcher(store, bot, config).start_polling(
-                bot, handle_as_tasks=False, close_bot_session=False,
+            store.bind_bots(parent.id, game.id if game is not None else None)
+            await parent.set_my_commands(
+                [BotCommand(command="start", description="Открыть бота"),
+                 BotCommand(command="menu", description="Родительское меню")],
+                scope=BotCommandScopeAllPrivateChats(),
+            )
+            await sync_topic_titles(store, parent, config.group)
+            bots = (parent, game) if game is not None else (parent,)
+            await dispatcher(store, parent, config, game).start_polling(
+                *bots, handle_as_tasks=False, close_bot_session=False,
             )
         finally:
             store.db.close()
