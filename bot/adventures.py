@@ -263,6 +263,7 @@ class Adventures:
                 return None
             if run["mode"] == "shared":
                 if account == invite["owner"] and self.bind(db, run["id"], account, game_id):
+                    self.save_receipt(db, run["id"], token_digest(token))
                     db.execute("DELETE FROM adventure_invites WHERE run_id=?", (run["id"],))
                     return invite["owner"], run["id"], None
                 return None
@@ -284,8 +285,37 @@ class Adventures:
             if approve and (self.store.one("SELECT 1 FROM parents WHERE telegram_id=?", invite["claimant"])
                             or not self.bind(db, run["id"], invite["claimant"], game_id)):
                 return False
+            if approve:
+                self.save_receipt(db, run["id"], invite["digest"])
             db.execute("DELETE FROM adventure_invites WHERE run_id=?", (run["id"],))
             return True
+
+    @staticmethod
+    def save_receipt(db, run_id, digest):
+        db.execute(
+            """INSERT INTO invitation_receipts(digest,run_id,generation)
+               SELECT ?,run_id,generation FROM adventure_connections WHERE run_id=?""", (digest, run_id),
+        )
+
+    def link_state(self, token, account, game_id):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32}", token):
+            return None
+        digest = token_digest(token)
+        if self.store.one(
+            """SELECT 1 FROM invitation_receipts r JOIN adventure_connections c
+               ON c.run_id=r.run_id AND c.generation=r.generation
+               WHERE r.digest=? AND c.bot_id=? AND c.account_id=?""", digest, game_id, account,
+        ):
+            return "connected"
+        pending = self.store.one(
+            """SELECT i.*,p.telegram_id AS owner FROM adventure_invites i
+               JOIN adventure_runs r ON r.id=i.run_id JOIN parents p ON p.id=r.parent_id WHERE i.digest=?""", digest,
+        )
+        if not pending or account not in (pending["owner"], pending["claimant"]):
+            return None
+        if pending["expires_at"] <= self.clock():
+            return "expired"
+        return "pending" if pending["claimant"] == account else None
 
     @staticmethod
     def bind(db, run_id, account, game_id):

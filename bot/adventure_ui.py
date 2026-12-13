@@ -1,12 +1,13 @@
 import json
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime
+from urllib.parse import urlencode
 
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import ForceReply
+from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
 
 from .adventures import Adventures, text_field
 from .wizard_ui import WizardMenu
-from .enrollment import city_zone
+
 
 STATUSES = {
     "draft": "оформляется", "ready": "оформлено, ждёт начала", "paused": "на паузе",
@@ -24,20 +25,56 @@ class AdventureMenu:
         self.wizard = WizardMenu(self)
 
     async def show(self, chat, text, buttons, prompt=None):
-        return await self.ui.screen(chat, text, *buttons, prompt=prompt)
+        screen = await self.ui.screen(chat, text, *buttons, prompt=prompt)
+        await self.focus(chat, screen)
+        return screen
 
-    async def ask(self, chat, text, action, *, run=None, child=None, item=""):
-        msg = await self.bot.send_message(chat, text, reply_markup=ForceReply())
+    def close_input(self, chat, *, choices=True):
+        self.store.write(
+            """UPDATE parent_prompts SET action='closed',item='',run_id=NULL,child_id=NULL
+               WHERE chat_id=? AND action<>'closed' AND (? OR action<>'choice')""", chat, choices,
+        )
+
+    async def retire_screen(self, chat, replacing=None):
+        previous = self.store.one("SELECT message_id FROM parent_screens WHERE chat_id=?", chat)
+        if previous and previous["message_id"] != replacing:
+            self.store.write("DELETE FROM parent_screens WHERE chat_id=?", chat)
+            try:
+                await self.bot.edit_message_reply_markup(chat_id=chat, message_id=previous["message_id"], reply_markup=None)
+            except TelegramAPIError:
+                pass
+
+    async def focus(self, chat, message):
+        message_id = getattr(message, "message_id", None)
+        if type(message_id) is int:
+            await self.retire_screen(chat, replacing=message_id)
+            self.store.write("INSERT OR REPLACE INTO parent_screens VALUES (?,?)", chat, message_id)
+
+    async def ask(self, chat, text, action, *, run=None, child=None, item="", buttons=None):
+        self.close_input(chat, choices=False)
+        await self.retire_screen(chat)
+        msg = await self.bot.send_message(chat, text, reply_markup=buttons or ForceReply())
         self.store.write("INSERT INTO parent_prompts VALUES (?,?,?,?,?,?)",
                          chat, msg.message_id, child, run, action, item)
+        if buttons:
+            await self.focus(chat, msg)
+        return msg
 
     async def reply(self, message):
-        if not message.reply_to_message:
-            return False
         chat = message.chat.id
+        previous = message.reply_to_message
         prompt = self.store.one("SELECT * FROM parent_prompts WHERE chat_id=? AND message_id=?",
-                                chat, message.reply_to_message.message_id)
+                                chat, previous.message_id) if previous else None
+        active = self.store.one(
+            """SELECT * FROM parent_prompts WHERE chat_id=? AND action IN ('answer','wizard_date','date','edit')
+               ORDER BY message_id DESC LIMIT 1""", chat,
+        )
+        if prompt is None and not previous:
+            prompt = active
         if not prompt:
+            if active:
+                await self.ui.say(chat, "Чтобы продолжить, ответьте на текущий вопрос или откройте /menu.")
+                return True
             return False
         value = (message.text or "").strip()
         run_id, child_id, item = prompt["run_id"], prompt["child_id"], prompt["item"]
@@ -49,27 +86,14 @@ class AdventureMenu:
                 await self.ui.say(chat, "Ответ не сохранён. Проверьте доступ и ответьте текстом до 500 символов.",
                                   ("К приключению", f"ad:run:{run_id}"))
                 return True
-        elif prompt["action"] == "settings_zone":
-            zone = city_zone(value)
-            if not zone:
-                await self.ui.say(chat, "Не нашли город. Укажите город с таким же временем.")
-                return True
-            self.store.write("INSERT OR REPLACE INTO parent_zones VALUES (?,?)", chat, zone)
-            await self.ask(chat, "Напишите дату начала в формате день.месяц.год.", "date", run=run_id)
         elif prompt["action"] == "date":
-            zone = self.wizard.state.zone(chat)
-            try:
-                day = datetime.strptime(value, "%d.%m.%Y").date()
-                if not zone or day < self.wizard.state.day(chat, 0):
-                    raise ValueError
-                start = datetime.combine(day, time.min, tzinfo=zone).timestamp()
-            except ValueError:
-                await self.ui.say(chat, "Укажите сегодняшнюю или будущую дату в формате день.месяц.год.")
+            day = self.wizard.parse_date(value)
+            if not day:
+                await self.ui.say(chat, "Напишите сегодняшнюю или будущую дату в формате день.месяц.год.")
                 return True
-            if not self.service.defer(chat, run_id, int(start)):
+            if not self.wizard.state.set_calendar_date(chat, run_id, day):
                 await self.ui.say(chat, "Это действие уже недоступно.")
                 return True
-            self.store.write("UPDATE adventure_wizards SET local_date=? WHERE run_id=?", day.isoformat(), run_id)
         elif prompt["action"] == "edit":
             if not await self.ui.edit_profile(chat, child_id, item, value):
                 return True
@@ -117,22 +141,36 @@ class AdventureMenu:
 
         title, _, body = description.partition("\n\n")
         body = escape(body).replace("Возраст:", "<b>Возраст</b>").replace(". Длительность:", "\n<b>Продолжительность</b>")
-        await self.ui.screen(chat, f"<b>{escape(title)}</b>\n\n{body}",
+        screen = await self.ui.screen(chat, f"<b>{escape(title)}</b>\n\n{body}",
                              ("Для одного ребёнка", f"ad:pick:{ident}:i"),
                              ("Для всей семьи", f"ad:pick:{ident}:f"),
                              ("Назад в каталог", "ad:catalog:0"), prompt=prompt, parse_mode="HTML")
+        await self.focus(chat, screen)
 
     async def list_runs(self, chat, history, child_id=0, prompt=None, offset=0):
         states = ("completed", "cancelled", "") if history else ("draft", "ready", "paused")
         runs = self.store.all(
-            """SELECT r.id,r.status,v.title FROM adventure_runs r JOIN parents p ON p.id=r.parent_id
-               JOIN adventure_versions v ON v.id=r.version_id WHERE p.telegram_id=? AND r.status IN (?, ?, ?)
+            """SELECT r.id,r.status,r.kind,v.title,c.account_id FROM adventure_runs r JOIN parents p ON p.id=r.parent_id
+               JOIN adventure_versions v ON v.id=r.version_id LEFT JOIN adventure_connections c ON c.run_id=r.id
+               WHERE p.telegram_id=? AND r.status IN (?, ?, ?)
                AND (?=0 OR EXISTS(SELECT 1 FROM adventure_members m WHERE m.run_id=r.id AND m.child_id=?))
                ORDER BY r.id DESC LIMIT 9 OFFSET ?""", chat, *states, child_id, child_id, offset,
         )
         title = "История приключений" if history else "Мои приключения"
-        buttons = [(f"{r['title'][:32]} · " + ("Продолжить оформление" if r["status"] == "draft" else STATUSES[r["status"]]),
-                    f"ad:run:{r['id']}") for r in runs[:8]]
+        _, labels = self.wizard.labels(chat)
+        buttons, lines = [], []
+        for row in runs[:8]:
+            members = self.service.members(row["id"])
+            names = " и ".join(labels.get(c["id"], c["name"]) for c in members)
+            kind = "Семейное" if row["kind"] == "family" else "Индивидуальное"
+            status = self.parent_status(row["status"], row["account_id"] is not None)
+            lines.append(f"{row['title']} · {names} · {kind}\n{status}")
+            short_names = " и ".join(labels.get(c["id"], c["name"]).split(", ", 1)[0]
+                                     + (" · " + labels[c["id"]].split(" · ", 1)[1]
+                                        if " · " in labels.get(c["id"], "") else "") for c in members)
+            buttons.append((f"{row['title'][:23]} · {short_names[:25]} · {kind}", f"ad:run:{row['id']}"))
+            if row["status"] == "draft":
+                buttons.append((f"Управление: {short_names[:35]}", f"ad:draft_settings:{row['id']}"))
         page = "history" if history else "mine"
         if not history and not child_id and offset == 0 and self.wizard.state.selection(chat):
             buttons.insert(0, ("Продолжить выбор участников", "wiz:selection"))
@@ -140,7 +178,16 @@ class AdventureMenu:
             buttons.append(("← Назад", f"ad:{page}:{child_id}:{max(0, offset - 8)}"))
         if len(runs) > 8:
             buttons.append(("Дальше →", f"ad:{page}:{child_id}:{offset + 8}"))
-        await self.show(chat, title if buttons else f"{title}\nПока здесь пусто.", buttons + [("В меню", "menu")], prompt)
+        await self.show(chat, title + "\n\n" + ("\n\n".join(lines) or "Пока здесь пусто."),
+                        buttons + [("В меню", "menu")], prompt)
+
+    @staticmethod
+    def parent_status(state, connected):
+        return {
+            "draft": "Оформление не завершено",
+            "ready": "Ждёт начала" if connected else "Ожидает подключения",
+            "paused": "На паузе", "completed": "Завершено", "cancelled": "Прекращено",
+        }[state]
 
     async def pick(self, chat, ident, kind, prompt):
         self.wizard.state.pick(chat, ident, "individual" if kind == "i" else "family")
@@ -193,9 +240,8 @@ class AdventureMenu:
         elif state == "paused" and settings:
             buttons.append(("Возобновить", f"ad:resume:{ident}"))
         flow = self.wizard.state.flow(ident)
-        zone = self.wizard.state.zone(chat)
         when = (self.wizard.date_text(date.fromisoformat(flow["local_date"])) if flow and flow["local_date"] else
-                self.wizard.date_text(datetime.fromtimestamp(run["not_before"], zone or UTC).date())
+                self.wizard.date_text(datetime.fromtimestamp(run["not_before"], UTC).date())
                 if run["not_before"] else "как можно скорее")
         mode_text = "в чате родителя" if run["mode"] == "shared" else "в отдельном аккаунте"
         kind = "семейное" if run["kind"] == "family" else "индивидуальное"
@@ -203,13 +249,19 @@ class AdventureMenu:
         waiting = state == "ready" and flow and not connected
         if waiting:
             buttons.append(("Назад к оформлению", f"ad:reopen:{ident}:{revision}"))
-        text = ("Шаг 5 из 5 · Подключение\n\n" if waiting else "") + (f"{run['title']} · {kind}\n{STATUSES[state].capitalize()}\n"
+        text = ("Шаг 5 из 5 · Подключение\n\n" if waiting else "") + (f"{run['title']} · {kind}\n{self.parent_status(state, connected)}\n"
                 f"Участники: {', '.join(labels.get(c['id'], c['name']) for c in members)}\n"
-                f"Начало: {when}\nПодключение: {mode_text} · {'подключено' if connected else 'не подключено'}")
+                f"Желаемое начало: {when}")
+        if settings:
+            text += f"\nПодключение: {mode_text} · {'подключено' if connected else 'не подключено'}"
+        pending = self.store.one("SELECT 1 FROM adventure_invites WHERE run_id=? AND claimant IS NOT NULL AND expires_at>?",
+                                 ident, int(self.service.clock()))
+        if state == "ready" and not connected and pending:
+            text += "\nОжидает вашего подтверждения."
         if state in ("draft", "ready", "paused") and not access:
             text += "\nДоступ оформлен не для всех участников или истёк."
         if notice:
-            text += f"\n\n{notice}"
+            text = f"{notice}\n\n{text}"
         if state in ("ready", "paused"):
             buttons.append(("Назад к приключению" if settings else "Настройки",
                             f"ad:{'run' if settings else 'settings'}:{ident}"))
@@ -297,6 +349,8 @@ class AdventureMenu:
         token = payload.removeprefix("adventure_")
         if token == payload:
             return
+        if self.service.link_state(token, chat, self.game_bot.id):
+            return
         result = self.service.redeem(token, chat, self.game_bot.id)
         if not result:
             return
@@ -315,11 +369,13 @@ class AdventureMenu:
             if not entry:
                 return
             title = entry["title"]
-            await self.ui.say(owner, f"Аккаунт «{label[:100]}» просит подключение к приключению «{title}». "
+            notice = await self.ui.say(owner, f"Аккаунт «{label[:100]}» просит подключение к приключению «{title}». "
                               "Подтвердите, если узнаёте его.",
                               ("Подтвердить", f"ad:yes:{request}"), ("Отклонить", f"ad:no:{request}"))
+            await self.focus(owner, notice)
         else:
-            await self.details(owner, run, notice="Ваш чат с Котом подключён.")
+            await self.retire_screen(owner)
+            await self.details(owner, run, notice="Готово! Чат с Чёрным Котом подключён.")
 
     async def callback(self, chat, data, prompt):
         _, action, *args = data.split(":")
@@ -330,7 +386,7 @@ class AdventureMenu:
             pending = self.store.one("SELECT run_id FROM adventure_invites WHERE request=?", args[0])
             if self.game_bot and pending and self.service.decide(chat, args[0], action == "yes", self.game_bot.id):
                 await self.details(chat, pending["run_id"], prompt,
-                                   "Чат с Котом подключён." if action == "yes" else "Подключение отклонено.")
+                                   "Готово! Чат с Чёрным Котом подключён." if action == "yes" else "Подключение отклонено.")
             else:
                 await self.ui.say(chat, "Подключение недоступно. Проверьте текущий статус в карточке приключения.",
                                   ("Мои приключения", "ad:mine:0"))
@@ -376,7 +432,14 @@ class AdventureMenu:
     async def run_action(self, chat, action, ident, numeric, args, prompt):
         run = self.service.run(chat, ident)
         if run["status"] == "draft":
-            await self.details(chat, ident, prompt)
+            if action == "draft_settings":
+                flow = self.wizard.state.ensure(run)
+                await self.wizard.show(chat, f"{run['title']}\nУправление оформлением",
+                                       [("Продолжить оформление", f"ad:run:{ident}"),
+                                        ("Удалить черновик", f"wiz:delete:{ident}:{flow['nonce']}"),
+                                        ("Назад", "ad:mine:0")], prompt)
+            else:
+                await self.details(chat, ident, prompt)
             return
         if action == "reopen" and len(numeric) == 2:
             if self.wizard.state.reopen(chat, ident, numeric[1]):
@@ -390,15 +453,11 @@ class AdventureMenu:
         notice = ""
         if action == "date" and run["status"] in ("draft", "ready", "paused"):
             self.retire_date_prompt(chat, ident)
-            if not self.wizard.state.zone(chat):
-                await self.ask(chat, "Напишите город, чтобы выбрать дату по вашему времени.", "settings_zone", run=ident)
-            else:
-                await self.ask(chat, "Напишите дату начала в формате день.месяц.год.", "date", run=ident)
+            await self.ask(chat, "Напишите дату начала в формате день.месяц.год.", "date", run=ident)
             return
         elif action == "now":
             self.retire_date_prompt(chat, ident)
-            self.service.defer(chat, ident, None)
-            self.store.write("UPDATE adventure_wizards SET local_date=NULL WHERE run_id=?", ident)
+            self.wizard.state.set_calendar_date(chat, ident, None)
         elif action == "change" and len(args) == 3 and len(numeric) == 2:
             if self.service.set_mode(chat, ident, args[1], numeric[1]):
                 notice = "Способ подключения изменён. При смене аккаунта прежняя ссылка и привязка отключаются."
@@ -411,28 +470,45 @@ class AdventureMenu:
         elif action == "disconnect" and len(numeric) == 2:
             if self.service.disconnect(chat, ident, numeric[1]):
                 notice = "Аккаунт отключён. Старые ссылки больше не действуют."
-        elif action == "invite" and self.game_bot and len(numeric) == 2:
-            if run["mode"] == "shared" and self.store.one(
-                "SELECT 1 FROM adventure_connections WHERE bot_id=? AND account_id=?", self.game_bot.id, chat,
-            ):
-                await self.ui.say(chat, "Ваш чат Кота уже связан с другим приключением. "
-                                  "Отключите его в карточке прежнего приключения.",
-                                  ("Мои приключения", "ad:mine:0"))
-                return
-            info = await self.game_bot.me()
-            token = self.service.issue(chat, ident, run["mode"], numeric[1])
-            if token:
-                text = ("Откройте ссылку со своего аккаунта. В одном чате может быть одно подключение."
-                        if run["mode"] == "shared" else
-                        "Передайте ссылку ребёнку, если его возраст позволяет пользоваться Telegram. "
-                        "Подключение потребует вашего подтверждения.")
-                await self.ui.say(chat, f"{text}\nСсылка действует 24 часа.\nhttps://t.me/{info.username}?start=adventure_{token}")
-                await self.details(chat, ident, prompt)
-                return
-            notice = "Ссылка недоступна. Проверьте участие и доступ."
+        elif action == "invite" and len(numeric) == 2:
+            await self.offer_connection(chat, ident, prompt, revision=numeric[1])
+            return
         await self.details(chat, ident, prompt, notice)
 
-
+    async def offer_connection(self, chat, ident, prompt=None, *, revision=None):
+        run = self.service.run(chat, ident)
+        if not run or not self.game_bot:
+            await self.details(chat, ident, prompt, "Подключение пока недоступно.")
+            return
+        if run["mode"] == "shared" and self.store.one(
+            "SELECT 1 FROM adventure_connections WHERE bot_id=? AND account_id=? AND run_id<>?",
+            self.game_bot.id, chat, ident,
+        ):
+            await self.details(chat, ident, prompt,
+                               "Ваш чат Кота уже связан с другим приключением. Отключите его в прежней карточке.")
+            return
+        info = await self.game_bot.me()
+        token = self.service.issue(chat, ident, run["mode"], revision)
+        if not token:
+            await self.details(chat, ident, prompt, "Ссылка больше недоступна. Откройте текущую карточку.")
+            return
+        url = f"https://t.me/{info.username}?start=adventure_{token}"
+        shared = run["mode"] == "shared"
+        label = "Открыть чат с Котом" if shared else "Передать ссылку ребёнку"
+        if not shared:
+            url = "https://t.me/share/url?" + urlencode({"url": url})
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=label, url=url)],
+            [InlineKeyboardButton(text="К приключению", callback_data=f"ad:run:{ident}")],
+        ])
+        await self.retire_screen(chat)
+        await self.ui.clear_buttons(prompt)
+        text = (f"{run['title']}\nОжидает подключения\n\n"
+                "Откройте чат и нажмите Start, если Telegram предложит это сделать." if shared else
+                f"{run['title']}\nОжидает подключения\n\n"
+                "Передайте ссылку ребёнку. После открытия подтвердите его аккаунт здесь.")
+        message = await self.bot.send_message(chat, text, reply_markup=markup)
+        await self.focus(chat, message)
 
     def retire_date_prompt(self, chat, ident):
         self.store.write(

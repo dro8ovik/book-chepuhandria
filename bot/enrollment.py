@@ -1,7 +1,7 @@
 import json
 import secrets
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+from datetime import UTC, datetime
+
 
 
 def nonce():
@@ -19,20 +19,6 @@ def child_labels(rows):
             suffix = f" · профиль {index}" if len(children) > 1 else ""
             labels[child["id"]] = f"{child['name'][:36]}, {child['age']} лет{suffix}"
     return labels
-
-
-def city_zone(value):
-    aliases = {"москва": "Europe/Moscow", "калининград": "Europe/Kaliningrad",
-               "екатеринбург": "Asia/Yekaterinburg", "новосибирск": "Asia/Novosibirsk",
-               "владивосток": "Asia/Vladivostok", "киев": "Europe/Kyiv", "минск": "Europe/Minsk",
-               "алматы": "Asia/Almaty", "лондон": "Europe/London", "берлин": "Europe/Berlin",
-               "нью-йорк": "America/New_York", "ереван": "Asia/Yerevan", "тбилиси": "Asia/Tbilisi"}
-    key = value.strip().casefold()
-    if key in aliases:
-        return aliases[key]
-    matches = {z for z in available_timezones()
-               if z.casefold() == key or z.rsplit("/", 1)[-1].replace("_", " ").casefold() == key}
-    return matches.pop() if len(matches) == 1 else None
 
 
 class Enrollment:
@@ -53,11 +39,16 @@ class Enrollment:
 
     def move(self, run_id, step):
         with self.store.transaction() as db:
-            db.execute("UPDATE adventure_wizards SET step=?,nonce=?,pending_date=NULL,delete_pending=0 WHERE run_id=?", (step, nonce(), run_id))
-            db.execute(
-                """UPDATE parent_prompts SET action='closed',item='',run_id=NULL,child_id=NULL
-                   WHERE run_id=? AND action IN ('answer','choice','wizard_date','zone')""", (run_id,),
-            )
+            self.advance(db, run_id, step)
+
+    @staticmethod
+    def advance(db, run_id, step):
+        db.execute("UPDATE adventure_wizards SET step=?,nonce=?,pending_date=NULL,delete_pending=0 WHERE run_id=?",
+                   (step, nonce(), run_id))
+        db.execute(
+            """UPDATE parent_prompts SET action='closed',item='',run_id=NULL,child_id=NULL
+               WHERE run_id=? AND action IN ('answer','choice','wizard_date','zone')""", (run_id,),
+        )
 
     def pick(self, chat, version, kind, run_id=None):
         if kind not in ("individual", "family"):
@@ -109,11 +100,16 @@ class Enrollment:
                     return reason
                 existing = self.service.open_for(child_id, version["product_id"])
                 if existing and existing["id"] != pick["run_id"]:
-                    return existing["id"]
+                    return existing["id"], existing["kind"]
                 selected = [child_id] if pick["kind"] == "individual" else selected + [child_id]
             db.execute("UPDATE adventure_picks SET selected=?,nonce=? WHERE chat_id=?",
                        (json.dumps(selected), nonce(), chat))
             return None
+
+    @staticmethod
+    def conflict(child, kind):
+        context = "семейном" if kind == "family" else "индивидуальном"
+        return f"{child['name']} уже участвует в {context} прохождении. Выберите другого ребёнка."
 
     def version(self, version_id):
         return self.store.one("""SELECT v.*,p.code FROM adventure_versions v JOIN products p ON p.id=v.product_id
@@ -137,7 +133,7 @@ class Enrollment:
                     return None, reason
                 existing = self.service.open_for(child["id"], version["product_id"])
                 if existing and existing["id"] != pick["run_id"]:
-                    return existing["id"], "Оформление уже начато."
+                    return existing["id"], existing["kind"], "Оформление уже начато."
             run_id = pick["run_id"]
             if run_id:
                 run = self.service.run(chat, run_id)
@@ -150,6 +146,8 @@ class Enrollment:
                 db.executemany("DELETE FROM adventure_members WHERE run_id=? AND child_id=?",
                                [(run_id, ident) for ident in prior - set(selected)])
                 if prior != set(selected):
+                    self.service.clear_connection(db, run_id)
+                    db.execute("UPDATE adventure_runs SET permitted_at=NULL,connection_revision=connection_revision+1 WHERE id=?", (run_id,))
                     db.execute("UPDATE adventure_wizards SET permission=NULL WHERE run_id=?", (run_id,))
             else:
                 newest = self.store.one("SELECT max(version) FROM adventure_versions WHERE product_id=?",
@@ -200,39 +198,36 @@ class Enrollment:
 
     def permit(self, run):
         ident = run["id"]
-        if self.missing(run) or not self.all_eligible(run):
-            return False
-        self.store.write("UPDATE adventure_wizards SET permission=? WHERE run_id=?",
-                         self.service.member_stamp(ident), ident)
-        self.move(ident, 4)
-        return True
+        with self.store.transaction() as db:
+            flow = self.flow(ident)
+            if not flow or flow["step"] != 3 or self.missing(run) or not self.all_eligible(run):
+                return False
+            db.execute("UPDATE adventure_wizards SET permission=? WHERE run_id=?",
+                       (self.service.member_stamp(ident), ident))
+            self.advance(db, ident, 4)
+            return True
 
     def all_eligible(self, run):
         members = self.service.members(run["id"])
         return (len(members) >= (2 if run["kind"] == "family" else 1)
                 and all(self.service.can_join(child, run["code"]) for child in members))
 
-    def zone(self, chat):
-        row = self.store.one("SELECT zone FROM parent_zones WHERE chat_id=?", chat)
-        try:
-            return ZoneInfo(row["zone"]) if row else None
-        except ZoneInfoNotFoundError:
-            return None
-
-    def day(self, chat, offset):
-        zone = self.zone(chat)
-        return datetime.fromtimestamp(self.service.clock(), zone).date() + timedelta(days=offset) if zone else None
-
-    def save_date(self, chat, run_id, chosen):
-        zone = self.zone(chat)
-        today = self.day(chat, 0)
-        if not zone or chosen < today:
-            return False
-        moment = datetime.combine(chosen, datetime.min.time(), tzinfo=zone)
-        if not self.service.defer(chat, run_id, int(moment.timestamp())):
-            return False
-        self.store.write("UPDATE adventure_wizards SET local_date=? WHERE run_id=?", chosen.isoformat(), run_id)
-        self.move(run_id, 5)
+    def set_calendar_date(self, owner, ident, chosen, *, advance=False):
+        with self.store.transaction() as db:
+            run = self.service.run(owner, ident)
+            if not run or run["status"] not in ("draft", "ready", "paused"):
+                return False
+            flow = self.flow(ident)
+            if advance and (not flow or flow["step"] != 4 or run["status"] != "draft"):
+                return False
+            db.execute("UPDATE adventure_runs SET not_before=NULL WHERE id=?", (ident,))
+            db.execute(
+                """INSERT INTO adventure_wizards(run_id,step,nonce,local_date,calendar_selected) VALUES (?,?,?,?,1)
+                   ON CONFLICT(run_id) DO UPDATE SET local_date=excluded.local_date,calendar_selected=1""",
+                (ident, 5 if advance else 4, nonce(), chosen.isoformat() if chosen else None),
+            )
+            if advance:
+                self.advance(db, ident, 5)
         return True
 
     def finish(self, owner, ident, mode, stamp):
@@ -240,7 +235,7 @@ class Enrollment:
             run = self.service.run(owner, ident)
             flow = self.flow(ident)
             if (not run or run["status"] != "draft" or not flow or flow["step"] != 5 or flow["nonce"] != stamp
-                    or not flow["local_date"] or flow["permission"] != self.service.member_stamp(ident)
+                    or flow["permission"] != self.service.member_stamp(ident)
                     or self.missing(run) or not self.all_eligible(run) or mode not in ("shared", "separate")
                     or (run["kind"] == "family" and mode != "shared")):
                 return False

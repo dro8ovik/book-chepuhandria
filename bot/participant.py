@@ -85,18 +85,31 @@ class Participant:
             await self.intro(chat_id, first=True)
             self.store.write("UPDATE parents SET welcomed=1 WHERE id=?", parent["id"])
         else:
-            await self.menu(chat_id)
+            await self.open_menu(chat_id)
+
+    async def open_menu(self, chat_id, prompt=None):
+        self.adventures.close_input(chat_id)
+        self.store.write(
+            """UPDATE adventure_wizards SET nonce=?,delete_pending=0 WHERE run_id IN
+               (SELECT r.id FROM adventure_runs r JOIN parents p ON p.id=r.parent_id WHERE p.telegram_id=?)""",
+            secrets.token_hex(6), chat_id,
+        )
+        self.store.write(
+            """INSERT OR IGNORE INTO paused_registrations
+               SELECT r.parent_id FROM registration r JOIN parents p ON p.id=r.parent_id WHERE p.telegram_id=?""", chat_id,
+        )
+        selection = self.adventures.wizard.state.selection(chat_id)
+        if selection:
+            # Keep the selection and its return link, invalidate buttons from the previous screen.
+            self.adventures.wizard.state.refresh_selection(chat_id)
+            self.store.write("UPDATE registration_returns SET pick_nonce=? WHERE chat_id=?",
+                             self.adventures.wizard.state.selection(chat_id)["nonce"], chat_id)
+        await self.adventures.retire_screen(chat_id, replacing=prompt.message_id if prompt else None)
+        await self.menu(chat_id, prompt)
 
     async def menu(self, chat_id, prompt=None):
-        active = self.store.one(
-            """SELECT c.name,c.id FROM parents p JOIN children c ON c.id=p.active_child
-               WHERE p.telegram_id=?""", chat_id,
-        )
-        title = "Меню родителя"
-        if active:
-            title += f"\nАктивный профиль: {active['name']}"
-        await self.screen(chat_id, title, ("Мои дети", "children"), ("Добавить ребёнка", "add"),
-                          ("Все приключения", "ad:catalog:0"), ("Мои приключения", "ad:mine:0"),
+        await self.screen(chat_id, "Меню родителя", ("Все приключения", "ad:catalog:0"),
+                          ("Мои приключения", "ad:mine:0"), ("Мои дети", "children"),
                           ("История приключений", "ad:history:0"), ("Подарки", "ad:gifts"),
                           ("О Чёрном Коте", "intro"), prompt=prompt)
 
@@ -108,23 +121,41 @@ class Participant:
         labels = [(names[row["id"]] +
                    (" (активный)" if row["id"] == parent["active_child"] else ""), f"child:{row['id']}") for row in children]
         await self.screen(chat_id, "Мои дети" if labels else "Профилей пока нет.",
-                          *labels, ("В меню", "menu"), prompt=prompt)
+                          *labels, ("Добавить ребёнка", "add"), ("В меню", "menu"), prompt=prompt)
 
     async def callback(self, chat_id, data, prompt=None):
         if data == "intro":
             await self.intro(chat_id)
             return
         if data == "menu":
-            await self.menu(chat_id, prompt)
+            await self.open_menu(chat_id, prompt)
             return
         parent = self.store.one("SELECT * FROM parents WHERE telegram_id=?", chat_id)
         if not parent:
             return
         parent_id = parent["id"]
+        action = data.split(":")
+        if action[0] in ("ad", "wiz", "wizq") and len(action) > 1:
+            editing = action[0] != "ad" or action[1] not in (
+                "catalog", "card", "mine", "history", "gifts", "run", "pick", "yes", "no",
+            )
+            recent = self.store.one("SELECT message_id FROM parent_screens WHERE chat_id=?", chat_id)
+            if editing and prompt and recent and recent[0] != prompt.message_id:
+                await self.clear_buttons(prompt)
+                await self.say(chat_id, "Этот шаг уже изменился. Откройте текущее оформление.", ("Мои приключения", "ad:mine:0"))
+                return
+            if action[0] == "ad" and action[1] in ("catalog", "card", "mine", "history", "gifts", "run", "pick"):
+                self.adventures.close_input(chat_id)
+                self.store.write("INSERT OR IGNORE INTO paused_registrations SELECT parent_id FROM registration WHERE parent_id=?", parent_id)
+        if (data.partition(":")[0] in ("consent", "rename", "mode", "cancel") and
+                self.store.one("SELECT 1 FROM paused_registrations WHERE parent_id=?", parent_id)):
+            await self.say(chat_id, "Регистрация на паузе. Откройте «Мои дети», чтобы продолжить.",
+                           ("Мои дети", "children"))
+            return
         if data.startswith("wiz:"):
             await self.adventures.wizard.callback(chat_id, data, prompt)
         elif data.startswith("wizq:") and prompt is not None:
-            row = self.store.one("SELECT * FROM parent_prompts WHERE chat_id=? AND message_id=? AND action='choice'",
+            row = self.store.one("SELECT * FROM parent_prompts WHERE chat_id=? AND message_id=? AND action IN ('choice','answer')",
                                  chat_id, prompt.message_id)
             if row:
                 await self.adventures.wizard.answer(chat_id, row, data[5:], prompt)
@@ -133,6 +164,16 @@ class Participant:
         elif data == "children":
             await self.children(chat_id, parent, prompt)
         elif data == "add":
+            self.adventures.close_input(chat_id)
+            await self.adventures.retire_screen(chat_id)
+            paused = self.store.one(
+                """SELECT r.* FROM registration r JOIN paused_registrations a ON a.parent_id=r.parent_id
+                   WHERE r.parent_id=? AND r.version=?""", parent_id, TERMS_VERSION,
+            )
+            self.store.write("DELETE FROM paused_registrations WHERE parent_id=?", parent_id)
+            if paused:
+                await self.registration_step(chat_id, paused)
+                return
             nonce = secrets.token_hex(8)
             self.store.write(
                 """INSERT INTO registration(parent_id,step,version,nonce) VALUES (?, 'consent', ?, ?)
@@ -159,24 +200,46 @@ class Participant:
                 int(time.time()), parent_id, TERMS_VERSION, nonce,
             )
             if changed:
-                await self.say(chat_id, "Как зовут ребёнка? Можно указать псевдоним.",
-                               ("Отмена", f"cancel:{nonce}"))
+                await self.clear_buttons(prompt)
+                await self.say(chat_id, "Как зовут ребёнка? Можно указать псевдоним.", ("Отмена", f"cancel:{nonce}"))
         elif data.startswith(("mode:shared:", "mode:separate:")):
             _, mode, nonce = data.split(":", 2)
-            legacy = not self.config.game_token
-            child = self.store.register(parent_id, mode, self.config.group, nonce, version=TERMS_VERSION, legacy=legacy)
-            if child is not None:
-                await self.clear_buttons(prompt)
-                ready = await create_topic(self.store, self.bot, child, self.config.group) if legacy else False
-                if await self.return_to_enrollment(chat_id):
-                    return
-                if legacy:
-                    await self.registered(chat_id, child, ready)
-                else:
-                    await self.say(chat_id, "Профиль готов. Теперь можно выбрать приключение.",
-                                   ("Все приключения", "ad:catalog:0"), ("Мои дети", "children"))
+            if not self.store.one("SELECT 1 FROM paused_registrations WHERE parent_id=?", parent_id):
+                await self.save_registration(chat_id, parent_id, nonce, mode, prompt)
         else:
             await self.profile_action(chat_id, data, prompt)
+
+    async def save_registration(self, chat, parent_id, nonce, mode, prompt=None):
+        legacy = not self.config.game_token
+        child = self.store.register(parent_id, mode, self.config.group, nonce, version=TERMS_VERSION, legacy=legacy)
+        if child is None:
+            return
+        await self.clear_buttons(prompt)
+        ready = await create_topic(self.store, self.bot, child, self.config.group) if legacy else False
+        if await self.return_to_enrollment(chat):
+            return
+        if legacy:
+            await self.registered(chat, child, ready)
+        else:
+            await self.say(chat, "Профиль готов. Теперь можно выбрать приключение.",
+                           ("Все приключения", "ad:catalog:0"), ("Мои дети", "children"))
+
+    async def registration_step(self, chat, draft):
+        nonce = draft["nonce"]
+        if draft["step"] == "consent":
+            await self.consent_prompt(chat, f"consent:{nonce}", f"cancel:{nonce}")
+        elif draft["step"] == "name":
+            await self.say(chat, "Как зовут ребёнка? Можно указать псевдоним.", ("Отмена", f"cancel:{nonce}"))
+        elif draft["step"] == "age":
+            await self.say(chat, "Укажите возраст в полных годах.", ("Отмена", f"cancel:{nonce}"))
+        elif self.config.game_token:
+            await self.say(chat, "У вас уже есть профиль с таким именем и возрастом. Можно указать другой псевдоним.",
+                           ("Оставить как есть", f"mode:shared:{nonce}"),
+                           ("Изменить имя", f"rename:{nonce}"), ("Отмена", f"cancel:{nonce}"))
+        else:
+            await self.say(chat, "Где ребёнок будет участвовать?",
+                           ("В чате родителя", f"mode:shared:{nonce}"),
+                           ("В отдельном аккаунте", f"mode:separate:{nonce}"), ("Отмена", f"cancel:{nonce}"))
 
     async def return_to_enrollment(self, chat_id):
         with self.store.transaction() as db:
@@ -437,7 +500,7 @@ class Participant:
     async def registration_message(self, message):
         draft = self.store.one(
             """SELECT r.* FROM registration r JOIN parents p ON p.id=r.parent_id
-               WHERE p.telegram_id=?""", message.chat.id,
+               WHERE p.telegram_id=? AND NOT EXISTS (SELECT 1 FROM paused_registrations a WHERE a.parent_id=r.parent_id)""", message.chat.id,
         )
         if not draft:
             return False
@@ -470,9 +533,12 @@ class Participant:
                            "имя или псевдоним, чтобы проще различать детей.\n\n") if duplicate else ""
                 edit = (("Изменить имя", f"rename:{nonce}"),) if duplicate else ()
                 if self.config.game_token:
-                    await self.say(chat_id, warning + "Способ подключения можно выбрать при оформлении приключения.",
-                                   ("Оставить как есть" if duplicate else "Сохранить профиль", f"mode:shared:{nonce}"),
-                                   *edit, ("Отмена", f"cancel:{nonce}"))
+                    if duplicate:
+                        await self.registration_step(chat_id, self.store.one(
+                            "SELECT * FROM registration WHERE parent_id=?", draft["parent_id"],
+                        ))
+                    else:
+                        await self.save_registration(chat_id, draft["parent_id"], nonce, "shared")
                     return True
                 await self.say(chat_id, warning + "Где ребёнок будет участвовать? Выберите свой чат для участия под присмотром. "
                                "Отдельный аккаунт подходит, если возраст ребёнка позволяет пользоваться Telegram.",

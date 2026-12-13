@@ -169,7 +169,7 @@ def test_version_one_to_two_migration_keeps_existing_rows(tmp_path):
     for _ in range(2):
         opened = Store(path)
         try:
-            assert opened.one("PRAGMA user_version")[0] == 3
+            assert opened.one("PRAGMA user_version")[0] == 4
             assert tuple(opened.one("SELECT * FROM message_routes")) == (10, 78, 4)
             assert opened.owner(10, 4)["name"] == "Лис"
             assert opened.one("SELECT thread_id FROM admin_topics")[0] == 101
@@ -257,7 +257,7 @@ async def test_game_start_invite_only_notifies_parent(store):
             assert store.one("SELECT account_id FROM adventure_connections")[0] == 10
             calls = [c.args[1] for c in parent.session.make_request.await_args_list]
             assert len(calls) == 1 and isinstance(calls[0], SendMessage)
-            assert "Ваш чат с Котом подключён" in calls[0].text
+            assert "Чат с Чёрным Котом подключён" in calls[0].text
 
 
 def test_organizer_cli_uses_existing_access_and_run_history(store, tmp_path, monkeypatch):

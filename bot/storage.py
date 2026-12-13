@@ -3,7 +3,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from .adventure_schema import SCHEMA as ADVENTURE_SCHEMA, WIZARD_SCHEMA
+from .adventure_schema import PARENT_FLOW_SCHEMA, SCHEMA as ADVENTURE_SCHEMA, WIZARD_SCHEMA
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS parents (
@@ -117,7 +117,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS current_entitlement
 """
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TWO_BOT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_identities (
     role TEXT PRIMARY KEY CHECK (role IN ('parent', 'game')),
@@ -145,7 +145,7 @@ class Store:
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise ValueError("База создана более новой версией бота.")
-            migrations = ((1, SCHEMA + TWO_BOT_SCHEMA), (2, ADVENTURE_SCHEMA), (3, WIZARD_SCHEMA))
+            migrations = ((1, SCHEMA + TWO_BOT_SCHEMA), (2, ADVENTURE_SCHEMA), (3, WIZARD_SCHEMA), (4, PARENT_FLOW_SCHEMA))
             for target, schema in migrations:
                 if version < target:
                     self.db.executescript(

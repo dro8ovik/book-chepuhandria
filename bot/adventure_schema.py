@@ -124,3 +124,25 @@ CREATE TABLE IF NOT EXISTS registration_returns (
     pick_nonce TEXT NOT NULL
 );
 """
+
+PARENT_FLOW_SCHEMA = """
+ALTER TABLE adventure_wizards ADD COLUMN calendar_selected INTEGER NOT NULL DEFAULT 0;
+UPDATE adventure_wizards SET local_date=COALESCE(pending_date,local_date),calendar_selected=1,
+    step=CASE WHEN step=4 AND pending_date IS NOT NULL AND permission IS NOT NULL THEN 5 ELSE step END,
+    pending_date=NULL
+WHERE local_date IS NOT NULL OR pending_date IS NOT NULL;
+CREATE TABLE IF NOT EXISTS invitation_receipts (
+    digest TEXT PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES adventure_connections(run_id) ON DELETE CASCADE,
+    generation TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS parent_screens (
+    chat_id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS paused_registrations (
+    parent_id INTEGER PRIMARY KEY REFERENCES registration(parent_id) ON DELETE CASCADE
+);
+UPDATE parent_prompts SET action='closed',item='',run_id=NULL,child_id=NULL
+WHERE action IN ('zone','settings_zone');
+"""

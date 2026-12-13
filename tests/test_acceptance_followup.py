@@ -143,6 +143,7 @@ async def test_additive_migration_and_existing_topic_rename(store):
     store.write("UPDATE children SET status='active' WHERE id=?", first)
     for table in old_tables:
         store.write(f"DROP TABLE {table}")
+    store.write("ALTER TABLE adventure_wizards DROP COLUMN calendar_selected")
     store.write("PRAGMA user_version = 0")
     with sqlite3.connect(":memory:") as snapshot:
         store.db.backup(snapshot)

@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, ErrorEvent, Message
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, ErrorEvent, MenuButtonCommands, Message
 
 from .admin import Admin
 from .config import Config
@@ -69,8 +69,10 @@ def dispatcher(store, bot, config, game_bot=None):
 
     @private.message(Command("menu"))
     async def menu(message):
-        if store.one("SELECT 1 FROM parents WHERE telegram_id=?", message.chat.id):
-            await ui.menu(message.chat.id)
+        if store.one("SELECT 1 FROM chat_bindings WHERE telegram_id=? AND mode='separate'", message.chat.id):
+            return
+        store.parent(message.chat.id)
+        await ui.open_menu(message.chat.id)
 
     @private.message(F.text.startswith("/"))
     async def unknown_command(message):
@@ -85,7 +87,8 @@ def dispatcher(store, bot, config, game_bot=None):
             return
         await acknowledge(query)
         if query.data.startswith("route:"):
-            await messaging.choose(query.from_user.id, query.data)
+            if not store.one("SELECT 1 FROM parents WHERE telegram_id=?", query.from_user.id):
+                await messaging.choose(query.from_user.id, query.data)
         else:
             await ui.callback(query.from_user.id, query.data, query.message if isinstance(query.message, Message) else None)
 
@@ -93,7 +96,19 @@ def dispatcher(store, bot, config, game_bot=None):
     async def player(message):
         if await ui.adventures.reply(message):
             return
-        if not await ui.registration_message(message):
+        if await ui.registration_message(message):
+            return
+        chat = message.chat.id
+        if store.one("SELECT 1 FROM parents WHERE telegram_id=?", chat):
+            previous = message.reply_to_message
+            if (previous and previous.from_user and previous.from_user.id == parent_id and store.one(
+                "SELECT 1 FROM message_routes WHERE chat_id=? AND message_id=?", chat, previous.message_id,
+            )):
+                await messaging.from_player(message)
+            else:
+                await ui.say(chat, "Откройте /menu, чтобы продолжить. Для прежней переписки ответьте на сообщение Кота.")
+            return
+        if store.one("SELECT 1 FROM chat_bindings WHERE telegram_id=? AND mode='separate'", chat):
             await messaging.from_player(message)
 
     @dp.errors()
@@ -133,6 +148,15 @@ async def check_staff_access(bot, group_id, *, game=False):
         raise ValueError(f"{role} в штабе нужны Manage Topics, Delete Messages{extra}.")
 
 
+async def configure_parent_menu(bot):
+    await bot.set_my_commands(
+        [BotCommand(command="start", description="Открыть бота"),
+         BotCommand(command="menu", description="Родительское меню")],
+        scope=BotCommandScopeAllPrivateChats(),
+    )
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+
+
 async def main():
     config = Config.from_environment()
     async with AsyncExitStack() as sessions:
@@ -146,11 +170,7 @@ async def main():
         store = Store(config.database)
         try:
             store.bind_bots(parent.id, game.id if game is not None else None)
-            await parent.set_my_commands(
-                [BotCommand(command="start", description="Открыть бота"),
-                 BotCommand(command="menu", description="Родительское меню")],
-                scope=BotCommandScopeAllPrivateChats(),
-            )
+            await configure_parent_menu(parent)
             await sync_topic_titles(store, parent, config.group)
             bots = (parent, game) if game is not None else (parent,)
             await dispatcher(store, parent, config, game).start_polling(

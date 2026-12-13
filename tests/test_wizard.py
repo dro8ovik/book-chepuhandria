@@ -35,6 +35,9 @@ class Bot:
     def __init__(self):
         self.messages = []
 
+    async def edit_message_reply_markup(self, chat_id, message_id, reply_markup=None):
+        return await self.messages[message_id - 1].edit_reply_markup(reply_markup)
+
     async def send_message(self, chat, text, **kwargs):
         msg = Message(self, text, **kwargs)
         self.messages.append(msg)
@@ -63,7 +66,6 @@ async def test_individual_wizard_back_and_resume_after_reopen(store):
     await press(ui, "Лис")
     run = service.open_for(one, service.catalog()[0]["product_id"])["id"]
     assert "Шаг 2 из 5" in ui.bot.messages[-1].text
-    await press(ui, "Продолжить анкету")
     source = ui.bot.messages[-1]
     old = source.button("Да")
     await press(ui, "Пока нет")
@@ -74,29 +76,28 @@ async def test_individual_wizard_back_and_resume_after_reopen(store):
     await press(ui, "Фонарь", current)
     await press(ui, "Карту", current)
     await press(ui, "Готово", current)
-    marker = current
-    await press(ui, "Пропустить", marker)
+    await press(ui, "Пропустить")
     assert any("Шаг 3 из 5" in msg.text for msg in ui.bot.messages)
     path = store.one("PRAGMA database_list")["file"]
     reopened = Store(path)
     try:
         from bot.adventures import Adventures
 
-        resumed = ui_for(reopened, Adventures(reopened, lambda: now[0]))
+        resumed = ui_for(reopened, Adventures(reopened, lambda: now[0]), ui.bot)
         await resumed.adventures.details(10, run)
         assert "Шаг 3 из 5" in resumed.bot.messages[-1].text
         await press(resumed, "Разрешаю")
-        assert "Когда вам удобно начать?" in resumed.bot.messages[-1].text
-        await press(resumed, "Сегодня")
-        await press(resumed, "Москва")
-        await press(resumed, "Завтра")
+        assert "Когда начнём приключение?" in resumed.bot.messages[-1].text
+        await press(resumed, "Выбрать дату")
+        assert await resumed.adventures.reply(NS(chat=NS(id=10), reply_to_message=None, text="не дата"))
+        assert await resumed.adventures.reply(NS(chat=NS(id=10), reply_to_message=None, text="14.12.2026"))
         assert "Шаг 5 из 5" in resumed.bot.messages[-1].text
-        await press(resumed, "Назад к дате")
+        await press(resumed, "Назад")
         assert "Выбрано:" in resumed.bot.messages[-1].text
-        await press(resumed, "Завтра")
-        await press(resumed, "В чате родителя")
+        await press(resumed, "Как можно скорее")
+        await press(resumed, "В моём Telegram")
         assert resumed.adventures.service.run(10, run)["status"] == "ready"
-        assert "Осталось подключить чат" in resumed.bot.messages[-1].text
+        assert "Ожидает подключения" in resumed.bot.messages[-1].text
     finally:
         reopened.db.close()
 
@@ -112,14 +113,13 @@ async def test_family_registration_return_and_next_child_automatic(store):
     await ui.callback(10, f"consent:{token}")
     for value in ("Лис", "9"):
         await ui.registration_message(NS(chat=NS(id=10), text=value))
-    assert "отличительное" in ui.bot.messages[-1].text
+    assert "другой псевдоним" in ui.bot.messages[-1].text
     await press(ui, "Оставить как есть")
     assert "Шаг 1 из 5" in ui.bot.messages[-1].text
     assert ui.bot.messages[-1].button("✓ Лис")
     assert ui.bot.messages[-1].button("Лис, 9 лет · профиль 2")
     await press(ui, "Сова")
-    await press(ui, "Подтвердить состав")
-    await press(ui, "Продолжить анкету")
+    await press(ui, "Продолжить")
     await press(ui, "Да")
     assert "Сова" in ui.bot.messages[-1].text
     assert "Анкета заполнена" in ui.bot.messages[-1].text
@@ -137,17 +137,19 @@ def test_change_family_invalidates_permission_and_stale_link(store):
     assert flow.select(10, created["nonce"], first) is None
     assert flow.select(10, flow.selection(10)["nonce"], second) is None
     run, _ = flow.confirm_selection(10, flow.selection(10)["nonce"])
+    flow.move(run, 3)
     assert flow.permit(service.run(10, run))
     store.write("INSERT INTO parent_zones VALUES (10,'Asia/Vladivostok')")
-    assert flow.save_date(10, run, flow.day(10, 0))
+    assert flow.set_calendar_date(10, run, date(2026, 12, 13), advance=True)
     stale = flow.flow(run)["nonce"]
     chosen = flow.pick(10, version, "family", run)
     flow.select(10, chosen["nonce"], extra)
     assert flow.confirm_selection(10, flow.selection(10)["nonce"])[0] == run
     assert flow.flow(run)["permission"] is None
     assert not flow.finish(10, run, "shared", stale)
+    flow.move(run, 3)
     assert flow.permit(service.run(10, run))
-    assert flow.save_date(10, run, flow.day(10, 0))
+    assert flow.set_calendar_date(10, run, date(2026, 12, 13), advance=True)
     assert flow.finish(10, run, "shared", flow.flow(run)["nonce"])
     token = service.issue(10, run, "shared")
     assert flow.reopen(10, run, service.run(10, run)["connection_revision"])
@@ -160,14 +162,14 @@ async def test_delete_draft_confirmation_and_ownership(store):
     one = service.begin(10, version, first, "individual")
     other = service.begin(10, version, second, "individual")
     ui = ui_for(store, service)
-    await ui.adventures.details(10, one)
+    await ui.callback(10, f"ad:draft_settings:{one}")
     await press(ui, "Удалить черновик")
     msg = ui.bot.messages[-1]
     stale = msg.button("Удалить черновик")
     await press(ui, "Назад")
     await ui.callback(10, stale, msg)
     assert service.run(10, one)
-    await ui.adventures.details(10, one)
+    await ui.callback(10, f"ad:draft_settings:{one}")
     await press(ui, "Удалить черновик")
     confirmed = ui.bot.messages[-1].button("Удалить черновик")
     _, _, ident, stamp = confirmed.split(":")
@@ -178,7 +180,7 @@ async def test_delete_draft_confirmation_and_ownership(store):
     assert store.owner(10, first)
 
 
-def test_local_day_and_duplicate_labels(store):
+def test_calendar_date_without_timezone_and_duplicate_labels(store):
     service, version, first, _, _, now = setup(store)
     second = register(store, store.parent(10)["id"], "ЛИС")
     flow = Enrollment(service)
@@ -186,9 +188,10 @@ def test_local_day_and_duplicate_labels(store):
     assert labels[first].endswith("профиль 1") and labels[second].endswith("профиль 2")
     assert "№" not in labels[first]
     now[0] = int(datetime(2026, 12, 13, 22, tzinfo=UTC).timestamp())
-    store.write("INSERT INTO parent_zones VALUES (10,'Europe/Moscow')")
-    assert flow.day(10, 0) == date(2026, 12, 14)
-    assert flow.day(10, 1) == date(2026, 12, 15)
+    ui = ui_for(store, service)
+    assert ui.adventures.wizard.parse_date("14.12.2026") == date(2026, 12, 14)
+    assert ui.adventures.wizard.parse_date("12.12.2026") is None
+    assert ui.adventures.wizard.parse_date("31.02.2027") is None
 
 
 def test_v2_upgrade_keeps_partial_answers_and_retires_previous_buttons(tmp_path):
@@ -217,7 +220,7 @@ def test_v2_upgrade_keeps_partial_answers_and_retires_previous_buttons(tmp_path)
     updated = Store(path)
     try:
         flow = Enrollment(Adventures(updated, lambda: 100))
-        assert updated.one("PRAGMA user_version")[0] == 3
+        assert updated.one("PRAGMA user_version")[0] == 4
         assert flow.question_rows(1) == {(1, "read"): 1}
         assert flow.missing(flow.service.run(10, 1))[1]["key"] == "choices"
         assert updated.one("SELECT action FROM parent_prompts WHERE message_id=500")[0] == "closed"
@@ -233,3 +236,41 @@ def test_access_labels_distinguish_missing_and_expired(store):
     assert "пока не открыт" in flow.access_reason(store.owner(10, second), "other")
     now[0] += 3 * 86400
     assert "закончился" in flow.access_reason(store.owner(10, first), "castle")
+
+
+@pytest.mark.asyncio
+async def test_new_parent_completes_first_adventure_without_an_existing_profile(store):
+    from urllib.parse import parse_qs, urlparse
+    from unittest.mock import AsyncMock
+
+    from bot.adventures import Adventures
+    from test_adventures import content
+
+    service = Adventures(store)
+    service.publish("castle", content())
+    store.bind_bots(123, 456)
+    ui = ui_for(store, service)
+    ui.adventures.game_bot = NS(id=456, me=AsyncMock(return_value=NS(username="test_cat")))
+    await ui.start(10)
+    await press(ui, "Продолжить")
+    await press(ui, "Все приключения")
+    await press(ui, "Путешествие")
+    await press(ui, "Для одного ребёнка")
+    await press(ui, "Добавить ребёнка")
+    await press(ui, "Согласен")
+    for value in ("Александрино", "9"):
+        assert await ui.registration_message(NS(chat=NS(id=10), text=value))
+    assert "Кто отправится" in ui.bot.messages[-1].text
+    child = store.one("SELECT id FROM children")[0]
+    assert service.access.change("grant", child, "castle", 7)
+    await press(ui, "Александрино")
+    assert "Разрешение на контакт" in ui.bot.messages[-1].text
+    await press(ui, "Разрешаю")
+    await press(ui, "Как можно скорее")
+    await press(ui, "В моём Telegram")
+    button = ui.bot.messages[-1].reply_markup.inline_keyboard[0][0]
+    assert button.text == "Открыть чат с Котом"
+    await ui.adventures.game_start(10, parse_qs(urlparse(button.url).query)["start"][0])
+    assert "Готово! Чат с Чёрным Котом подключён." in ui.bot.messages[-1].text
+    assert "Ждёт начала" in ui.bot.messages[-1].text
+    assert "Настройки" in [v.text for row in ui.bot.messages[-1].reply_markup.inline_keyboard for v in row]
