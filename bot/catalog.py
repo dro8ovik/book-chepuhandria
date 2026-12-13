@@ -27,6 +27,7 @@ def main():
             access.add_argument("days", type=int)
     finish = commands.add_parser("finish", help="Завершить прохождение")
     finish.add_argument("run", type=int)
+    commands.add_parser("profiles", help="Показать номера профилей для организатора")
     runs = commands.add_parser("runs", help="Показать номера прохождений для профиля")
     runs.add_argument("child", type=int)
     args = parser.parse_args()
@@ -47,6 +48,9 @@ def main():
             if not service.access.change(args.command, args.child, args.code, getattr(args, "days", None)):
                 parser.error("Проверьте профиль, код, срок и состояние доступа.")
             print("Доступ обновлён.")
+        elif args.command == "profiles":
+            for row in store.all("SELECT id,name,age,parent_id FROM children WHERE status<>'deleting' ORDER BY parent_id,id"):
+                print(f"№{row['id']} · {row['name']}, {row['age']} лет · семья №{row['parent_id']}")
         elif args.command == "runs":
             for row in store.all(
                 """SELECT r.id,r.status,v.title FROM adventure_runs r JOIN adventure_members m ON m.run_id=r.id

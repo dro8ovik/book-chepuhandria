@@ -94,3 +94,33 @@ BEGIN
         AND NOT EXISTS (SELECT 1 FROM adventure_members WHERE run_id=OLD.run_id);
 END;
 """
+
+WIZARD_SCHEMA = """
+UPDATE parent_prompts SET action='closed',item='',run_id=NULL,child_id=NULL
+WHERE run_id IS NOT NULL AND action IN ('answer','choice','date');
+CREATE TABLE IF NOT EXISTS adventure_wizards (
+    run_id INTEGER PRIMARY KEY REFERENCES adventure_runs(id) ON DELETE CASCADE,
+    step INTEGER NOT NULL CHECK(step BETWEEN 1 AND 5),
+    nonce TEXT NOT NULL,
+    permission TEXT,
+    local_date TEXT,
+    pending_date TEXT,
+    delete_pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS adventure_picks (
+    chat_id INTEGER PRIMARY KEY,
+    version_id INTEGER NOT NULL REFERENCES adventure_versions(id),
+    run_id INTEGER REFERENCES adventure_runs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('individual','family')),
+    selected TEXT NOT NULL,
+    nonce TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS parent_zones (
+    chat_id INTEGER PRIMARY KEY,
+    zone TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS registration_returns (
+    chat_id INTEGER PRIMARY KEY,
+    pick_nonce TEXT NOT NULL
+);
+"""

@@ -1,0 +1,410 @@
+import json
+from datetime import date, datetime
+
+from .enrollment import Enrollment, child_labels, city_zone
+
+BACK = ("В меню", "menu")
+ZONES = ("Москва", "Калининград", "Екатеринбург", "Новосибирск", "Владивосток")
+
+
+class WizardMenu:
+    def __init__(self, menu):
+        self.menu = menu
+
+    @property
+    def state(self):
+        return Enrollment(self.menu.service)
+
+    @property
+    def store(self):
+        return self.menu.store
+
+    def labels(self, chat):
+        rows = self.store.all("""SELECT c.* FROM children c JOIN parents p ON p.id=c.parent_id
+                                WHERE p.telegram_id=? AND c.status<>'deleting' ORDER BY c.id""", chat)
+        return rows, child_labels(rows)
+
+    async def show(self, chat, text, buttons, prompt=None):
+        return await self.menu.show(chat, text, buttons, prompt)
+
+    async def selection(self, chat, prompt=None, notice=""):
+        pick = self.state.selection(chat)
+        if not pick:
+            await self.menu.catalog(chat, 0, prompt)
+            return
+        version = self.state.version(pick["version_id"])
+        selected = json.loads(pick["selected"])
+        buttons = []
+        rows, labels = self.labels(chat)
+        for child in rows:
+            ident = child["id"]
+            reason = self.state.access_reason(child, version["code"])
+            suffix = (" · срок истёк" if "закончился" in reason else " · нет доступа") if reason else ""
+            label = ("✓ " if ident in selected else "") + labels[ident] + suffix
+            buttons.append((label[:63], f"wiz:sel:{pick['nonce']}:{ident}"))
+        if pick["kind"] == "family":
+            buttons.append(("Подтвердить состав", f"wiz:confirm:{pick['nonce']}"))
+        text = ("Выберите детей для семейного приключения." if pick["kind"] == "family"
+                else "Кто отправится в приключение?")
+        back = f"ad:run:{pick['run_id']}" if pick["run_id"] else f"ad:card:{version['id']}"
+        await self.show(chat, f"Шаг 1 из 5 · Участники\n\n{text}" + (f"\n\n{notice}" if notice else ""),
+                        buttons + [("Добавить ребёнка", f"wiz:child:{pick['nonce']}"), ("Назад", back), BACK], prompt)
+
+    async def render(self, chat, run, prompt=None, notice=""):
+        ident = run["id"]
+        flow = self.state.ensure(run)
+        action = lambda key: f"wiz:{key}:{ident}:{flow['nonce']}"
+        step = flow["step"]
+        if step == 1:
+            pick = self.state.selection(chat)
+            if not pick or pick["run_id"] != ident:
+                self.state.pick(chat, run["version_id"], run["kind"], ident)
+            else:
+                self.state.refresh_selection(chat)
+            await self.selection(chat, prompt, notice)
+            return
+        _, labels = self.labels(chat)
+        members = self.menu.service.members(ident)
+        names = ", ".join(labels.get(c["id"], c["name"]) for c in members)
+        reason = next((reason for c in members if (reason := self.state.access_reason(c, run["code"]))), "")
+        if reason:
+            await self.show(chat, reason, [("К участникам", action("members")), BACK], prompt)
+            return
+        if step == 2:
+            questions = self.state.questions(run)
+            answers = self.state.question_rows(ident)
+            lines = []
+            for child in members:
+                total = sum((child["id"], q["key"]) in answers for q in questions)
+                lines.append(f"{'✓ ' if total == len(questions) else ''}{labels[child['id']]} · {total} из {len(questions)}")
+            text = ("Шаг 2 из 5 · Знакомство с участниками\n\n"
+                    "Чтобы Чёрный Кот мог подобрать интересные задания, ответьте на несколько вопросов "
+                    "о вашем ребёнке.\n\n" + "\n".join(lines))
+            buttons = [("Продолжить анкету", action("next"))] if self.state.missing(run) else [
+                ("К разрешению на контакт", action("permission")),
+            ]
+            if answers:
+                buttons.append(("Посмотреть ответы", action("review")))
+            buttons.append(("Назад к участникам", action("members")))
+        elif step == 3:
+            text = (f"Шаг 3 из 5 · Разрешение на контакт\n\nРазрешаете Чёрному Коту написать "
+                    f"участникам приключения «{run['title']}»?\n\n{names}\n\n"
+                    "Перед началом каждый ребёнок сможет согласиться играть или отказаться.")
+            buttons = [("Разрешаю", action("permit")), ("Не сейчас", action("later")),
+                       ("Посмотреть и исправить ответы", action("review")), ("Назад к анкетам", action("forms"))]
+        elif step == 4:
+            text = "Шаг 4 из 5 · Дата начала\n\nКогда вам удобно начать?"
+            if flow["local_date"]:
+                text += f"\nВыбрано: {self.date_text(date.fromisoformat(flow['local_date']))}."
+            buttons = [("Сегодня", action("today")), ("Завтра", action("tomorrow")),
+                       ("Выбрать другую дату", action("date")), ("Назад", action("permission"))]
+        else:
+            text = ("Шаг 5 из 5 · Подключение\n\nГде ребёнку будет удобно общаться с Котом? "
+                    "Отдельный аккаунт подходит, если это разрешено возрастными требованиями Telegram.")
+            if run["kind"] == "family":
+                text = "Шаг 5 из 5 · Подключение\n\nДля семейного приключения используйте свой общий чат с Котом."
+                buttons = [("Подключить мой чат", action("shared"))]
+            else:
+                buttons = [("В чате родителя", action("shared")), ("В отдельном аккаунте", action("separate"))]
+            buttons.append(("Назад к дате", action("dates")))
+        await self.show(chat, text + (f"\n\n{notice}" if notice else ""),
+                        buttons + [("Удалить черновик", action("delete")), BACK], prompt)
+
+    @staticmethod
+    def date_text(day):
+        months = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+        return f"{day.day} {months[day.month - 1]} {day.year}"
+
+    async def review(self, chat, run, prompt, page=0):
+        flow = self.state.flow(run["id"])
+        answers = self.state.question_rows(run["id"])
+        _, labels = self.labels(chat)
+        buttons = [(f"{labels[child['id']][:24]} · вопрос {i + 1}",
+                    f"wiz:edit:{run['id']}:{flow['nonce']}:{child['id']}:{i}")
+                   for child in self.menu.service.members(run["id"])
+                   for i, q in enumerate(self.state.questions(run)) if (child["id"], q["key"]) in answers]
+        page = min(page, max(0, (len(buttons) - 1) // 12))
+        visible = buttons[page * 12:(page + 1) * 12]
+        navigation = f"wiz:review:{run['id']}:{flow['nonce']}"
+        if page > 0:
+            visible.append(("← Назад к предыдущим ответам", f"{navigation}:{page - 1}"))
+        if (page + 1) * 12 < len(buttons):
+            visible.append(("Следующие ответы →", f"{navigation}:{page + 1}"))
+        await self.show(chat, "Шаг 2 из 5 · Ответы\n\nВыберите вопрос, чтобы посмотреть или исправить ответ.",
+                        visible + [("Назад", f"ad:run:{run['id']}"), BACK], prompt)
+
+    async def next(self, chat, run, prompt=None, thanks=""):
+        missing = self.state.missing(run)
+        if missing:
+            child, question = missing
+            await self.question(chat, run, child, question, prompt, thanks=thanks)
+        else:
+            self.state.move(run["id"], 3)
+            await self.render(chat, run, prompt, "Спасибо! Анкеты заполнены.")
+
+    async def question(self, chat, run, child, question, prompt=None, *, editing=False, thanks=""):
+        ident = run["id"]
+        self.state.move(ident, 2)
+        flow = self.state.flow(ident)
+        _, labels = self.labels(chat)
+        questions = self.state.questions(run)
+        index = questions.index(question)
+        key = question["key"]
+        current = self.state.question_rows(ident).get((child["id"], key))
+        context = json.dumps([key, current if isinstance(current, list) else [], editing, flow["nonce"]])
+        tip = "\nМожно выбрать несколько вариантов." if question["type"] == "multiple" else ""
+        if editing:
+            if current is None:
+                answer = "Пропущен"
+            elif question["type"] == "single":
+                answer = question["options"][current]
+            elif question["type"] == "multiple":
+                answer = ", ".join(question["options"][i] for i in current)
+            else:
+                answer = current
+            tip += f"\nСохранённый ответ: {answer}"
+        text = (f"Шаг 2 из 5 · Анкета\n{labels[child['id']]} · вопрос {index + 1} из {len(questions)}"
+                f"\n\n{question['text']}{tip}" + (f"\n\n{thanks}" if thanks else ""))
+        back = self.question_navigation(ident, child["id"], index, flow["nonce"], editing)
+        if question["type"] == "text":
+            buttons = [("Пропустить", f"wizq:skip:{flow['nonce']}")] if not question.get("required", True) else []
+            marker = await self.show(chat, text + "\n\nОтветьте на следующий запрос.", buttons + back, prompt)
+            self.store.write("INSERT OR REPLACE INTO parent_prompts VALUES (?,?,?,?,?,?)",
+                             chat, marker.message_id, child["id"], ident, "choice", context)
+            await self.menu.ask(chat, "Напишите ответ на этот вопрос.", "answer", run=ident, child=child["id"], item=context)
+        else:
+            buttons = self.buttons(question, current if isinstance(current, list) else [], flow["nonce"])
+            msg = await self.show(chat, text, buttons + back, prompt)
+            self.store.write("INSERT OR REPLACE INTO parent_prompts VALUES (?,?,?,?,?,?)",
+                             chat, msg.message_id, child["id"], ident, "choice", context)
+
+    @staticmethod
+    def question_navigation(run, child, index, stamp, editing):
+        buttons = []
+        if index and not editing:
+            buttons.append(("Предыдущий ответ", f"wiz:edit:{run}:{stamp}:{child}:{index - 1}"))
+        buttons.append(("Назад к ответам" if editing else "Назад к анкетам",
+                        f"wiz:{'review' if editing else 'forms'}:{run}:{stamp}"))
+        return buttons + [BACK]
+
+    def buttons(self, question, selected, stamp):
+        return [(text, f"wizq:{data.rsplit(':', 1)[1]}:{stamp}") for text, data in self.menu.choices(question, selected)]
+
+    def prompt_question(self, chat, row):
+        if not row or not row["item"].startswith("["):
+            return None
+        run = self.menu.service.run(chat, row["run_id"])
+        flow = self.state.flow(row["run_id"])
+        key, selected, editing, stamp = json.loads(row["item"])
+        if not flow or flow["step"] != 2 or flow["nonce"] != stamp or not self.menu.service.draft_valid(run, row["child_id"]):
+            return None
+        question = next((q for q in self.state.questions(run) if q["key"] == key), None)
+        return run, question, selected, editing, stamp
+
+    async def answer(self, chat, row, value, prompt=None):
+        context = self.prompt_question(chat, row)
+        if not context:
+            await self.show(chat, "Этот вопрос уже закрыт. Откройте текущее оформление.", [("Мои приключения", "ad:mine:0")])
+            return
+        run, question, selected, editing, stamp = context
+        child = row["child_id"]
+        text_reply = row["action"] == "answer"
+        if not text_reply:
+            value, _, submitted = value.partition(":")
+            if submitted != stamp:
+                await self.show(chat, "Этот вопрос уже изменился.", [("К оформлению", f"ad:run:{run['id']}")])
+                return
+            if value == "skip":
+                value = None
+            elif question["type"] == "multiple" and value == "done":
+                value = selected
+            elif value.isascii() and value.isdecimal() and len(value) < 3 and int(value) < len(question.get("options", [])):
+                value = int(value)
+                if question["type"] == "multiple":
+                    selected = sorted(set(selected) ^ {value})
+                    self.store.write("UPDATE parent_prompts SET item=? WHERE chat_id=? AND message_id=?",
+                                     json.dumps([question["key"], selected, editing, stamp]), chat, prompt.message_id)
+                    index = self.state.questions(run).index(question)
+                    nav = self.question_navigation(run["id"], child, index, stamp, editing)
+                    await self.menu.ui.replace_buttons(prompt, *self.buttons(question, selected, stamp), *nav)
+                    return
+            else:
+                return
+        if not self.state.answer(chat, run["id"], child, question["key"], value):
+            await self.show(chat, "Выберите ответ или, если нужен текст, напишите до 500 символов.",
+                            [("К оформлению", f"ad:run:{run['id']}")])
+            return
+        self.state.move(run["id"], 2)
+        if editing:
+            await self.review(chat, run, prompt)
+        else:
+            next_item = self.state.missing(run)
+            thanks = "Спасибо! Анкета заполнена. Теперь вопросы о следующем ребёнке." if next_item and next_item[0]["id"] != child else ""
+            await self.next(chat, run, prompt, thanks)
+
+    async def date_action(self, chat, run, action, prompt):
+        ident = run["id"]
+        flow = self.state.flow(ident)
+        if not self.state.zone(chat):
+            buttons = [(city, f"wiz:z{i}:{ident}:{flow['nonce']}") for i, city in enumerate(ZONES)]
+            buttons += [("Другой город", f"wiz:city:{ident}:{flow['nonce']}"), ("Назад", f"ad:run:{ident}"), BACK]
+            await self.show(chat, "Шаг 4 из 5 · Дата начала\n\nВыберите ваш город или город с таким же временем.",
+                            buttons, prompt)
+            return
+        if action == "date":
+            self.state.move(ident, 4)
+            flow = self.state.flow(ident)
+            await self.menu.ask(chat, "Напишите дату в формате день.месяц.год, например 24.12.2026.",
+                                "wizard_date", run=ident, item=flow["nonce"])
+            return
+        chosen = self.state.day(chat, int(action == "tomorrow"))
+        if self.state.save_date(chat, ident, chosen):
+            await self.render(chat, self.menu.service.run(chat, ident), prompt)
+
+    async def reply(self, chat, row, value):
+        if row["action"] == "answer":
+            await self.answer(chat, row, value)
+            return
+        ident = row["run_id"]
+        flow = self.state.flow(ident)
+        run = self.menu.service.run(chat, ident)
+        if not flow or not run or run["status"] != "draft" or flow["step"] != 4 or flow["nonce"] != row["item"]:
+            await self.show(chat, "Этот запрос уже закрыт.", [("Мои приключения", "ad:mine:0")])
+            return
+        if row["action"] == "zone":
+            zone = city_zone(value)
+            if not zone:
+                await self.show(chat, "Не нашли город. Напишите город с тем же временем или название латиницей.",
+                                [("К оформлению", f"ad:run:{ident}")])
+                return
+            self.store.write("INSERT OR REPLACE INTO parent_zones VALUES (?,?)", chat, zone)
+            self.state.move(ident, 4)
+            await self.render(chat, run)
+            return
+        try:
+            chosen = datetime.strptime(value, "%d.%m.%Y").date()
+        except ValueError:
+            chosen = None
+        if not chosen or chosen < self.state.day(chat, 0):
+            await self.show(chat, "Выберите сегодняшнюю или будущую дату. Например, 24.12.2026.",
+                            [("К оформлению", f"ad:run:{ident}")])
+            return
+        self.state.move(ident, 4)
+        stamp = self.state.flow(ident)["nonce"]
+        self.store.write("UPDATE adventure_wizards SET pending_date=? WHERE run_id=?", chosen.isoformat(), ident)
+        await self.show(chat, f"Шаг 4 из 5 · Дата начала\n\n{self.date_text(chosen)}",
+                        [("Подтвердить дату", f"wiz:save_date:{ident}:{stamp}"),
+                         ("Изменить дату", f"wiz:date:{ident}:{stamp}"),
+                         ("Назад", f"ad:run:{ident}"), BACK])
+
+    async def callback(self, chat, data, prompt):
+        _, action, *args = data.split(":")
+        if action == "selection":
+            await self.selection(chat, prompt)
+            return
+        if action in ("sel", "confirm", "child", "apply") and args:
+            pick = self.state.selection(chat)
+            if not pick or pick["nonce"] != args[0]:
+                await self.selection(chat, prompt, "Этот шаг уже изменился.")
+                return
+            if action == "child":
+                self.store.write("INSERT OR REPLACE INTO registration_returns VALUES (?,?)", chat, pick["nonce"])
+                await self.menu.ui.callback(chat, "add", prompt)
+                return
+            if action == "sel":
+                error = self.state.select(chat, args[0], int(args[1])) if len(args) == 2 and args[1].isdigit() else True
+                if type(error) is int:
+                    await self.show(chat, "Оформление уже начато. Продолжим с того места, где остановились?",
+                                    [("Продолжить оформление", f"ad:run:{error}"), ("Назад", f"ad:card:{pick['version_id']}")], prompt)
+                    return
+                if error or pick["kind"] == "family":
+                    await self.selection(chat, prompt, str(error) if error else "")
+                    return
+                pick = self.state.selection(chat)
+            if pick["run_id"] and action != "apply":
+                prior = {c["id"] for c in self.menu.service.members(pick["run_id"])}
+                if prior - set(json.loads(pick["selected"])):
+                    await self.show(chat, "Ответы исключённых детей будут удалены из этого черновика.",
+                                    [("Сохранить новый состав", f"wiz:apply:{pick['nonce']}"),
+                                     ("Назад", f"ad:run:{pick['run_id']}")], prompt)
+                    return
+            run_id, notice = self.state.confirm_selection(chat, pick["nonce"])
+            if run_id:
+                await self.menu.details(chat, run_id, prompt, notice)
+            else:
+                await self.selection(chat, prompt, notice)
+            return
+
+        if len(args) < 2 or not args[0].isascii() or not args[0].isdecimal() or len(args[0]) > 18:
+            return
+        ident = int(args[0])
+        run = self.menu.service.run(chat, ident)
+        flow = self.state.flow(ident)
+        if not run or run["status"] != "draft" or not flow or flow["nonce"] != args[1]:
+            await self.show(chat, "Этот шаг уже изменился.", [("К оформлению", f"ad:run:{ident}"), BACK], prompt)
+            return
+        step = flow["step"]
+        if action == "delete":
+            self.state.move(ident, step)
+            stamp = self.state.flow(ident)["nonce"]
+            self.store.write("UPDATE adventure_wizards SET delete_pending=1 WHERE run_id=?", ident)
+            await self.show(chat, "Удалить незавершённое оформление? Его ответы будут удалены, "
+                            "а профили и другие приключения сохранятся.",
+                            [("Удалить черновик", f"wiz:erase:{ident}:{stamp}"), ("Назад", f"wiz:keep:{ident}:{stamp}")], prompt)
+        elif action == "keep":
+            self.state.move(ident, step)
+            await self.render(chat, run, prompt)
+        elif action == "erase":
+            if self.state.delete(chat, ident, args[1]):
+                await self.menu.list_runs(chat, False, prompt=prompt)
+        elif action == "members" and step == 2:
+            self.state.move(ident, 1)
+            self.state.pick(chat, run["version_id"], run["kind"], ident)
+            await self.selection(chat, prompt)
+        elif action == "forms" and step in (2, 3):
+            self.state.move(ident, 2)
+            await self.render(chat, run, prompt)
+        elif action == "review" and step in (2, 3):
+            self.state.move(ident, 2)
+            page = int(args[2]) if len(args) == 3 and args[2].isdecimal() and len(args[2]) <= 6 else 0
+            await self.review(chat, run, prompt, page)
+        elif action == "edit" and step == 2 and len(args) == 4 and all(v.isdecimal() and len(v) <= 18 for v in args[2:]):
+            child = self.store.owner(chat, int(args[2]))
+            qs = self.state.questions(run)
+            index = int(args[3])
+            if child and index < len(qs) and self.menu.service.draft_valid(run, child["id"]):
+                await self.question(chat, run, child, qs[index], prompt, editing=True)
+        elif action == "next" and step == 2:
+            await self.next(chat, run, prompt)
+        elif action == "permission" and step in (2, 4) and not self.state.missing(run):
+            self.state.move(ident, 3)
+            await self.render(chat, run, prompt)
+        elif action == "later" and step == 3:
+            self.state.move(ident, 3)
+            await self.menu.list_runs(chat, False, prompt=prompt)
+        elif action == "permit" and step == 3 and self.state.permit(run):
+            await self.render(chat, run, prompt)
+        elif action == "dates" and step == 5:
+            self.state.move(ident, 4)
+            await self.render(chat, run, prompt)
+        elif action in ("today", "tomorrow", "date") and step == 4:
+            await self.date_action(chat, run, action, prompt)
+        elif action == "save_date" and step == 4 and flow["pending_date"]:
+            if self.state.save_date(chat, ident, date.fromisoformat(flow["pending_date"])):
+                await self.render(chat, self.menu.service.run(chat, ident), prompt)
+            else:
+                await self.render(chat, run, prompt, "Эта дата уже прошла. Выберите другую.")
+        elif action == "city" and step == 4:
+            self.state.move(ident, 4)
+            flow = self.state.flow(ident)
+            await self.menu.ask(chat, "Напишите ваш город или город с таким же временем.", "zone",
+                                run=ident, item=flow["nonce"])
+        elif action in {f"z{i}" for i in range(len(ZONES))} and step == 4:
+            self.store.write("INSERT OR REPLACE INTO parent_zones VALUES (?,?)",
+                             chat, city_zone(ZONES[int(action[1:])]))
+            self.state.move(ident, 4)
+            await self.render(chat, run, prompt)
+        elif action in ("shared", "separate") and step == 5 and self.state.finish(chat, ident, action, args[1]):
+            await self.menu.details(chat, ident, prompt, "Оформление сохранено. Осталось подключить чат.")
+        else:
+            await self.render(chat, run, prompt, "Это действие больше недоступно.")

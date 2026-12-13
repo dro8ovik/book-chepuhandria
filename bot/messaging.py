@@ -3,6 +3,7 @@ from enum import Enum
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from .terms import consent_allows_play
+from .enrollment import child_labels
 from .welcome import remember
 
 SUPPORTED = {"text", "photo", "video", "voice", "video_note"}
@@ -98,8 +99,9 @@ class Messaging:
             """INSERT INTO pending_routes VALUES (?,?) ON CONFLICT(chat_id)
                DO UPDATE SET message_id=excluded.message_id""", chat, message.message_id,
         )
+        names = child_labels(candidates)
         await self.ui.say(chat, "Для какого ребёнка отправить последнее сообщение?",
-                          *((f"{c['name']} · {c['age']} лет", f"route:{message.message_id}:{c['id']}")
+                          *((names[c["id"]], f"route:{message.message_id}:{c['id']}")
                             for c in eligible))
 
     async def explain_unavailable(self, chat, child_id):
