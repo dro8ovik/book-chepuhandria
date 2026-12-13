@@ -70,6 +70,10 @@ class Participation:
                    SELECT claimant FROM invitations WHERE child_id=? UNION
                    SELECT telegram_id FROM chat_bindings WHERE child_id=?)""", (child_id, child_id),
             )
+            db.execute("UPDATE parent_prompts SET child_id=NULL,run_id=NULL,action='closed',item='' WHERE child_id=?",
+                       (child_id,))
+            db.execute("DELETE FROM adventure_members WHERE child_id=?", (child_id,))
+            db.execute("DELETE FROM adventure_gifts WHERE child_id=?", (child_id,))
             db.execute("DELETE FROM invitations WHERE child_id=?", (child_id,))
             topic = self.store.one("SELECT * FROM admin_topics WHERE child_id=?", child_id)
 

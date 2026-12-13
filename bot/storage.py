@@ -3,6 +3,8 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
+from .adventure_schema import SCHEMA as ADVENTURE_SCHEMA
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS parents (
     id INTEGER PRIMARY KEY,
@@ -115,7 +117,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS current_entitlement
 """
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TWO_BOT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_identities (
     role TEXT PRIMARY KEY CHECK (role IN ('parent', 'game')),
@@ -143,11 +145,12 @@ class Store:
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise ValueError("База создана более новой версией бота.")
-            if version == 0:
-                self.db.executescript(
-                    "BEGIN IMMEDIATE;\n" + SCHEMA + TWO_BOT_SCHEMA
-                    + f"\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
-                )
+            migrations = ((1, SCHEMA + TWO_BOT_SCHEMA), (2, ADVENTURE_SCHEMA))
+            for target, schema in migrations:
+                if version < target:
+                    self.db.executescript(
+                        "BEGIN IMMEDIATE;\n" + schema + f"\nPRAGMA user_version = {target};\nCOMMIT;"
+                    )
         except Exception:
             self.db.close()
             raise
@@ -206,7 +209,7 @@ class Store:
                WHERE p.telegram_id=? AND c.id=?""", telegram_id, child_id,
         )
 
-    def register(self, parent_id, mode, group_id, nonce="", *, version=None):
+    def register(self, parent_id, mode, group_id, nonce="", *, version=None, legacy=True):
         with self.transaction() as db:
             draft = db.execute(
                 "SELECT * FROM registration WHERE parent_id=? AND step='mode' AND nonce=?", (parent_id, nonce),
@@ -221,13 +224,14 @@ class Store:
                 "INSERT INTO consents(child_id,parent_id,version,granted_at) VALUES (?,?,?,?)",
                 (child_id, parent_id, draft["version"], draft["granted_at"]),
             )
-            db.execute("INSERT INTO admin_topics(child_id,group_id) VALUES (?,?)", (child_id, group_id))
-            if mode == "shared":
+            if legacy:
+                db.execute("INSERT INTO admin_topics(child_id,group_id) VALUES (?,?)", (child_id, group_id))
+            if mode == "shared" and legacy:
                 db.execute(
                     """INSERT INTO chat_bindings(child_id,telegram_id,mode)
                        SELECT ?,telegram_id,'shared' FROM parents WHERE id=?""", (child_id, parent_id),
                 )
-            if mode == "shared":
+            if mode == "shared" and legacy:
                 db.execute(
                     "UPDATE parents SET active_child=? WHERE id=? AND active_child IS NULL",
                     (child_id, parent_id),

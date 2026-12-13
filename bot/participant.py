@@ -4,10 +4,11 @@ import time
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from .adventure_ui import AdventureMenu
 from .invitations import Invitations
 from .participation import DELETE_TTL_MINUTES, Participation
 from .terms import INTRO, TERMS, TERMS_VERSION, has_current_consent
-from .topics import create_topic
+from .topics import create_topic, sync_topic_titles
 from .welcome import welcome_child
 
 
@@ -18,15 +19,39 @@ def keyboard(*buttons):
 
 
 class Participant:
-    def __init__(self, store, bot, config):
+    def __init__(self, store, bot, config, game_bot=None):
         self.store = store
         self.bot = bot
         self.config = config
         self.invitations = Invitations(store)
         self.participation = Participation(store, bot)
+        self.adventures = AdventureMenu(self, game_bot)
 
     async def say(self, chat_id, text, *buttons):
-        await self.bot.send_message(chat_id, text, reply_markup=keyboard(*buttons) if buttons else None)
+        return await self.bot.send_message(chat_id, text, reply_markup=keyboard(*buttons) if buttons else None)
+
+    async def screen(self, chat_id, text, *buttons, prompt=None):
+        if prompt is not None and prompt.text != text:
+            try:
+                return await prompt.edit_text(text, reply_markup=keyboard(*buttons) if buttons else None)
+            except TelegramAPIError:
+                await self.clear_buttons(prompt)
+        elif prompt is not None and await self.replace_buttons(prompt, *buttons):
+            return prompt
+        return await self.say(chat_id, text, *buttons)
+
+    @staticmethod
+    async def replace_buttons(prompt, *buttons):
+        try:
+            await prompt.edit_reply_markup(reply_markup=keyboard(*buttons) if buttons else None)
+        except TelegramAPIError as error:
+            if "message is not modified" not in error.message.casefold():
+                return False
+        return True
+
+    async def clear_buttons(self, prompt):
+        if prompt is not None:
+            await self.replace_buttons(prompt)
 
     async def consent_prompt(self, chat_id, accept, decline):
         await self.bot.send_message(chat_id, TERMS, parse_mode="HTML", reply_markup=keyboard(
@@ -59,7 +84,7 @@ class Participant:
         else:
             await self.menu(chat_id)
 
-    async def menu(self, chat_id):
+    async def menu(self, chat_id, prompt=None):
         active = self.store.one(
             """SELECT c.name,c.id FROM parents p JOIN children c ON c.id=p.active_child
                WHERE p.telegram_id=?""", chat_id,
@@ -67,31 +92,35 @@ class Participant:
         title = "Меню родителя"
         if active:
             title += f"\nАктивный профиль: {active['name']}"
-        await self.say(chat_id, title, ("Мои дети", "children"),
-                       ("Добавить ребёнка", "add"), ("О Чёрном Коте", "intro"))
+        await self.screen(chat_id, title, ("Мои дети", "children"), ("Добавить ребёнка", "add"),
+                          ("Все приключения", "ad:catalog:0"), ("Мои приключения", "ad:mine:0"),
+                          ("История приключений", "ad:history:0"), ("Подарки", "ad:gifts"),
+                          ("О Чёрном Коте", "intro"), prompt=prompt)
 
-    async def children(self, chat_id, parent):
+    async def children(self, chat_id, parent, prompt=None):
         children = self.store.all(
             "SELECT * FROM children WHERE parent_id=? ORDER BY id", parent["id"],
         )
-        labels = [(f"{row['name']} · {row['age']} лет" +
+        labels = [(f"{row['name'][:40]} · {row['age']} лет · №{row['id']}" +
                    (" (активный)" if row["id"] == parent["active_child"] else ""), f"child:{row['id']}") for row in children]
-        await self.say(chat_id, "Мои дети" if labels else "Профилей пока нет.",
-                       *labels, ("В меню", "menu"))
+        await self.screen(chat_id, "Мои дети" if labels else "Профилей пока нет.",
+                          *labels, ("В меню", "menu"), prompt=prompt)
 
     async def callback(self, chat_id, data, prompt=None):
         if data == "intro":
             await self.intro(chat_id)
             return
         if data == "menu":
-            await self.menu(chat_id)
+            await self.menu(chat_id, prompt)
             return
         parent = self.store.one("SELECT * FROM parents WHERE telegram_id=?", chat_id)
         if not parent:
             return
         parent_id = parent["id"]
-        if data == "children":
-            await self.children(chat_id, parent)
+        if data.startswith("ad:"):
+            await self.adventures.callback(chat_id, data, prompt)
+        elif data == "children":
+            await self.children(chat_id, parent, prompt)
         elif data == "add":
             nonce = secrets.token_hex(8)
             self.store.write(
@@ -116,10 +145,16 @@ class Participant:
                                ("Отмена", f"cancel:{nonce}"))
         elif data.startswith(("mode:shared:", "mode:separate:")):
             _, mode, nonce = data.split(":", 2)
-            child = self.store.register(parent_id, mode, self.config.group, nonce, version=TERMS_VERSION)
+            legacy = not self.config.game_token
+            child = self.store.register(parent_id, mode, self.config.group, nonce, version=TERMS_VERSION, legacy=legacy)
             if child is not None:
-                ready = await create_topic(self.store, self.bot, child, self.config.group)
-                await self.registered(chat_id, child, ready)
+                await self.clear_buttons(prompt)
+                if legacy:
+                    ready = await create_topic(self.store, self.bot, child, self.config.group)
+                    await self.registered(chat_id, child, ready)
+                else:
+                    await self.say(chat_id, "Профиль готов. Теперь можно выбрать приключение.",
+                                   ("Все приключения", "ad:catalog:0"), ("Мои дети", "children"))
         else:
             await self.profile_action(chat_id, data, prompt)
 
@@ -224,7 +259,11 @@ class Participant:
                 status = "Профиль удалён."
             else:
                 status = "Участие остановлено. Пока не удалось завершить удаление. Попробуйте ещё раз из карточки ребёнка."
+            await self.clear_buttons(prompt)
             await self.say(chat_id, status, ("Мои дети", "children"))
+            if done:
+                parent = self.store.one("SELECT * FROM parents WHERE telegram_id=?", chat_id)
+                await self.children(chat_id, parent)
             return
         if action == "keep":
             child_id = self.participation.cancel_delete(chat_id, value)
@@ -239,7 +278,18 @@ class Participant:
         if not child:
             return
         if action == "child":
-            await self.profile(chat_id, child)
+            await self.profile(chat_id, child, prompt)
+        elif action in ("edit_name", "edit_age") and child["status"] != "deleting":
+            await self.clear_buttons(prompt)
+            field = "name" if action == "edit_name" else "age"
+            label = "новое имя или псевдоним" if field == "name" else "возраст в полных годах"
+            self.store.write(
+                """UPDATE parent_prompts SET child_id=NULL,action='closed',item=''
+                   WHERE chat_id=? AND child_id=? AND action='edit' AND item=?""",
+                chat_id, child_id, field,
+            )
+            await self.adventures.ask(chat_id, f"Напишите {label} в ответ на это сообщение.", "edit",
+                                      child=child_id, item=field)
         elif action == "active":
             if child["mode"] == "shared" and child["status"] != "deleting":
                 self.store.write("UPDATE parents SET active_child=? WHERE telegram_id=?", child_id, chat_id)
@@ -252,8 +302,7 @@ class Participant:
             self.store.write("INSERT OR REPLACE INTO consent_requests VALUES (?,?,?)", child_id, token, TERMS_VERSION)
             await self.consent_prompt(chat_id, f"renew_yes:{token}", f"renew_no:{token}")
         elif action == "history":
-            await self.say(chat_id, f"У профиля «{child['name']}» пока нет приключений.",
-                           ("Назад", f"child:{child_id}"))
+            await self.adventures.list_runs(chat_id, True, child_id, prompt)
         elif action in {"pause", "resume"}:
             self.participation.set_pause(child_id, action == "pause")
             if action == "resume":
@@ -262,55 +311,82 @@ class Participant:
         elif action == "delete":
             token = self.participation.request_delete(child_id, chat_id)
             if token:
-                await self.say(chat_id, f"Удалить профиль «{child['name']}» и его тему? "
+                await self.say(chat_id, f"Удалить профиль «{child['name']}» №{child_id}? Личная тема будет удалена. "
+                               "Общая семейная история может сохраниться, если сообщения нельзя разделить. "
+                               "Копии в чатах Telegram могут остаться. "
                                f"Подтверждение действует {DELETE_TTL_MINUTES} мин.",
                                ("Подтвердить удаление", f"erase:{token}"),
                                ("Отмена", f"keep:{token}"))
-        elif action == "invite":
+        elif action == "invite" and self.has_legacy_topic(child_id):
             await self.invite(chat_id, child_id)
-        elif action in {"shared", "separate", "disconnect"}:
+        elif action in {"shared", "separate", "disconnect"} and self.has_legacy_topic(child_id):
             mode = "separate" if action == "disconnect" else action
             if self.invitations.set_mode(chat_id, child_id, mode):
                 if mode == "shared":
                     await welcome_child(self.store, self.bot, self.config, child_id)
-                await self.profile(chat_id, self.store.owner(chat_id, child_id))
+                await self.say(chat_id, "Способ подключения обновлён. Прежняя ссылка отключена.")
+                await self.profile(chat_id, self.store.owner(chat_id, child_id), prompt)
 
-    async def profile(self, chat_id, child):
+    def has_legacy_topic(self, child_id):
+        return self.store.one("SELECT 1 FROM admin_topics WHERE child_id=?", child_id) is not None
+
+    async def edit_profile(self, chat_id, child_id, field, value):
+        child = self.store.owner(chat_id, child_id)
+        if not child or child["status"] == "deleting":
+            await self.say(chat_id, "Этот профиль больше недоступен.")
+            return False
+        if field == "name" and value and len(value) <= 64 and value.isprintable():
+            self.store.write("UPDATE children SET name=? WHERE id=?", value, child_id)
+        elif field == "age" and value.isascii() and value.isdecimal() and len(value) <= 2 and int(value) <= 17:
+            self.store.write("UPDATE children SET age=? WHERE id=?", int(value), child_id)
+        else:
+            await self.say(chat_id, "Укажите имя до 64 символов или возраст от 0 до 17 для выбранного поля.")
+            return False
+        if self.has_legacy_topic(child_id):
+            await sync_topic_titles(self.store, self.bot, self.config.group)
+        return True
+
+    async def profile(self, chat_id, child, prompt=None):
         ident = child["id"]
         binding = self.store.one("SELECT * FROM chat_bindings WHERE child_id=?", ident)
         buttons = []
-        if child["status"] == "active":
+        legacy = self.has_legacy_topic(ident)
+        if child["status"] == "active" and legacy:
             buttons.append(("На паузу", f"pause:{ident}"))
-        elif child["status"] == "paused":
+        elif child["status"] == "paused" and legacy:
             buttons.append(("Продолжить участие", f"resume:{ident}"))
         if child["status"] != "deleting":
             if not has_current_consent(self.store, ident):
                 buttons.append(("Обновить согласие", f"renew:{ident}"))
             if child["mode"] == "shared" and binding:
                 buttons.append(("Выбрать активным", f"active:{ident}"))
-            if child["mode"] == "separate" and not binding:
+            if legacy and child["mode"] == "separate" and not binding:
                 pending = self.invitations.pending(chat_id, ident)
                 if pending:
                     await self.approval_prompt(chat_id, child["name"], pending["claimant"], pending["request_id"])
                 buttons.append(("Новая ссылка", f"invite:{ident}"))
             if binding and child["mode"] == "separate":
                 buttons.append(("Отключить аккаунт", f"disconnect:{ident}"))
-            if not binding or child["mode"] == "separate":
+            if legacy and (not binding or child["mode"] == "separate"):
                 buttons.append(("В чате родителя", f"shared:{ident}"))
-            else:
+            elif legacy:
                 buttons.append(("В отдельном аккаунте", f"separate:{ident}"))
         if child["status"] == "deleting":
             buttons.append(("Повторить удаление", f"delete:{ident}"))
         else:
-            buttons.extend((("История приключений", f"history:{ident}"),
+            buttons.extend((("Изменить имя", f"edit_name:{ident}"), ("Изменить возраст", f"edit_age:{ident}"),
+                            ("Мои приключения", f"ad:mine:{ident}"), ("История приключений", f"history:{ident}"),
                             ("Удалить профиль", f"delete:{ident}")))
         status = {"pending": "ждёт начала", "active": "участвует",
                   "paused": "на паузе", "deleting": "удаляется"}[child["status"]]
-        details = f"{child['name']}, {child['age']} лет · {status}"
+        connection = ("чат родителя" if child["mode"] == "shared" else "отдельный аккаунт") if binding else "нет"
+        details = (f"{child['name']}, {child['age']} лет · №{ident}\n"
+                   f"Регистрация: {'удаляется' if child['status'] == 'deleting' else 'завершена'}\n"
+                   f"Прежнее подключение: {connection}\n"
+                   f"Прежнее участие: {status if legacy else 'не оформлено'}")
         if child["status"] != "deleting":
             details += "\nОтдельный аккаунт подходит, если возраст ребёнка позволяет пользоваться Telegram."
-        await self.say(chat_id, details,
-                       *buttons, ("Мои дети", "children"))
+        await self.screen(chat_id, details, *buttons, ("Мои дети", "children"), prompt=prompt)
 
 
     async def registration_message(self, message):
@@ -340,7 +416,17 @@ class Participant:
             else:
                 self.store.write("UPDATE registration SET step='mode', age=? WHERE parent_id=?",
                                  int(value), draft["parent_id"])
-                await self.say(chat_id, "Где ребёнок будет участвовать? Выберите свой чат для участия под присмотром. "
+                duplicate = any(
+                    row["name"].strip().casefold() == draft["name"].strip().casefold()
+                    for row in self.store.all("SELECT name FROM children WHERE parent_id=? AND age=?",
+                                              draft["parent_id"], int(value))
+                )
+                warning = "У вас уже есть профиль с таким именем и возрастом. Можно продолжить.\n\n" if duplicate else ""
+                if self.config.game_token:
+                    await self.say(chat_id, warning + "Способ подключения можно выбрать при оформлении приключения.",
+                                   ("Сохранить профиль", f"mode:shared:{nonce}"), ("Отмена", f"cancel:{nonce}"))
+                    return True
+                await self.say(chat_id, warning + "Где ребёнок будет участвовать? Выберите свой чат для участия под присмотром. "
                                "Отдельный аккаунт подходит, если возраст ребёнка позволяет пользоваться Telegram.",
                                ("В чате родителя", f"mode:shared:{nonce}"),
                                ("В отдельном аккаунте", f"mode:separate:{nonce}"),

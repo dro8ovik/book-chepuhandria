@@ -152,7 +152,7 @@ def test_version_one_migration_preserves_full_previous_database(store):
     for _ in range(2):
         reopened = Store(path)
         try:
-            assert reopened.one("PRAGMA user_version")[0] == 1
+            assert reopened.one("PRAGMA user_version")[0] == 2
             assert not reopened.all("PRAGMA foreign_key_check")
             assert snapshot(reopened) == original
             reopened.bind_bots(123, 456)

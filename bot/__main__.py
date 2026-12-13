@@ -22,7 +22,7 @@ log = logging.getLogger("chepuhandria")
 ONE_USE_ACTIONS = {
     "add", "cancel", "consent", "mode", "approve", "reject", "active", "pause", "resume",
     "delete", "erase", "keep", "invite", "shared", "separate", "disconnect", "route",
-    "renew", "renew_yes", "renew_no",
+    "renew", "renew_yes", "renew_no", "edit_name", "edit_age",
 }
 
 
@@ -38,7 +38,7 @@ async def acknowledge(query, text=None):
 
 
 def dispatcher(store, bot, config, game_bot=None):
-    ui = Participant(store, bot, config)
+    ui = Participant(store, bot, config, game_bot)
     messaging = Messaging(store, bot, config, ui)
     admin = Admin(store, bot, config, messaging)
     dp = Dispatcher(disable_fsm=True)
@@ -91,6 +91,8 @@ def dispatcher(store, bot, config, game_bot=None):
 
     @private.message()
     async def player(message):
+        if await ui.adventures.reply(message):
+            return
         if not await ui.registration_message(message):
             await messaging.from_player(message)
 
@@ -108,9 +110,13 @@ def dispatcher(store, bot, config, game_bot=None):
         async def is_game(event, bot: Bot):
             return bot.id == game_id
 
-        game_router.message.filter(is_game, F.chat.id == config.group)
+        game_router.message.filter(is_game)
         game_router.message.register(GameStaff(store, game_bot, config).prepare_topic,
-                                     Command("prepare_game_topic"))
+                                     F.chat.id == config.group, Command("prepare_game_topic"))
+
+        @game_router.message(F.chat.type == "private", F.from_user.id == F.chat.id, CommandStart())
+        async def game_start(message, command):
+            await ui.adventures.game_start(message.chat.id, command.args or "")
         dp.include_router(game_router)
     return dp
 
