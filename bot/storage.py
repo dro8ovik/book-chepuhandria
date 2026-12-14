@@ -3,7 +3,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from .commerce_schema import SCHEMA as COMMERCE_SCHEMA
+from .commerce_schema import READING_SCHEMA, SCHEMA as COMMERCE_SCHEMA
 from .adventure_schema import PARENT_FLOW_SCHEMA, SCHEMA as ADVENTURE_SCHEMA, WIZARD_SCHEMA
 
 SCHEMA = """
@@ -118,7 +118,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS current_entitlement
 """
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 TWO_BOT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_identities (
     role TEXT PRIMARY KEY CHECK (role IN ('parent', 'game')),
@@ -154,9 +154,23 @@ class Store:
                     )
             if version < 5:
                 self.migrate_commerce()
+            if version < 6:
+                self.migrate_reading()
         except Exception:
             self.db.close()
             raise
+
+    def migrate_reading(self):
+        with self.transaction() as db:
+            # Recheck after acquiring the lock in case another process just migrated.
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 6:
+                return
+            for statement in READING_SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("Обновление базы не прошло проверку связей.")
+            db.execute("PRAGMA user_version=6")
 
     def migrate_commerce(self):
         # Rebuild the age constraint without running ON DELETE actions on existing children.

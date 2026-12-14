@@ -140,20 +140,24 @@ def test_version_one_migration_preserves_full_previous_database(store):
     store.write("INSERT INTO entitlements VALUES (1,?,1,100,200,NULL)", child)
     store.write("DROP TABLE game_topics")
     store.write("DROP TABLE bot_identities")
+    for name in ("reading_choices", "adventure_intro_attempts"):
+        store.write(f"DROP TABLE {name}")
+    for name in ("purchase_intents", "orders", "participation_rights"):
+        store.write(f"ALTER TABLE {name} DROP COLUMN reading")
     store.write("ALTER TABLE adventure_wizards DROP COLUMN calendar_selected")
     store.write("PRAGMA user_version=0")
 
     def snapshot(db):
         return {row[0]: [tuple(entry) for entry in db.all(f'SELECT * FROM "{row[0]}"')]
                 for row in db.all("SELECT name FROM sqlite_master WHERE type='table'")
-                if row[0] not in {"bot_identities", "game_topics"}}
+                if row[0] not in {"bot_identities", "game_topics", "adventure_intro_attempts", "reading_choices"}}
 
     original = snapshot(store)
     path = store.one("PRAGMA database_list")["file"]
     for _ in range(2):
         reopened = Store(path)
         try:
-            assert reopened.one("PRAGMA user_version")[0] == 5
+            assert reopened.one("PRAGMA user_version")[0] == 6
             assert not reopened.all("PRAGMA foreign_key_check")
             assert snapshot(reopened) == original
             reopened.bind_bots(123, 456)

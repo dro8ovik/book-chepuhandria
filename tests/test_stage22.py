@@ -180,6 +180,7 @@ async def test_url_invite_success_replay_expiry_and_revocation(store, mode):
             await dp.feed_update(game, event(2, f"/start {payload}", user=user))
             if mode == "separate":
                 assert not store.all("SELECT * FROM adventure_connections")
+                assert not [c for c in game.session.make_request.await_args_list if isinstance(c.args[1], SendMessage)]
                 request = store.one("SELECT request FROM adventure_invites WHERE run_id=?", run)[0]
                 assert not service.decide(20, request, True, 456)
                 await ui.callback(10, f"ad:yes:{request}")
@@ -187,6 +188,9 @@ async def test_url_invite_success_replay_expiry_and_revocation(store, mode):
                            if isinstance(call.args[1], SendMessage)]
                 assert any("просит подключение" in text for text in notices)
                 assert any("Готово! Чат с Чёрным Котом подключён." in text for text in notices)
+            letters = [c.args[1] for c in game.session.make_request.await_args_list if isinstance(c.args[1], SendMessage)]
+            assert len(letters) == 1 and letters[0].chat_id == user
+            assert service.run(10, run)["status"] == "ready"
             assert service.link_state(token, user, 456) == "connected"
             count = parent.session.make_request.await_count
             await dp.feed_update(game, event(3, f"/start {payload}", user=user))
@@ -221,12 +225,16 @@ def test_upgrade_from_v3_keeps_pending_calendar_and_closes_city_prompt(store):
     assert flow.permit(service.run(10, run))
     store.write("UPDATE adventure_wizards SET pending_date='2099-12-24' WHERE run_id=?", run)
     store.write("INSERT INTO parent_prompts VALUES (10,500,NULL,?,'zone','old')", run)
+    for name in ("reading_choices", "adventure_intro_attempts"):
+        store.write(f"DROP TABLE {name}")
+    for name in ("purchase_intents", "orders", "participation_rights"):
+        store.write(f"ALTER TABLE {name} DROP COLUMN reading")
     store.write("ALTER TABLE adventure_wizards DROP COLUMN calendar_selected")
     store.write("PRAGMA user_version=3")
     reopened = Store(store.one("PRAGMA database_list")["file"])
     try:
         migrated = Enrollment(Adventures(reopened))
-        assert reopened.one("PRAGMA user_version")[0] == 5
+        assert reopened.one("PRAGMA user_version")[0] == 6
         assert (migrated.flow(run)["step"], migrated.flow(run)["local_date"]) == (5, "2099-12-24")
         assert migrated.flow(run)["permission"]
         assert reopened.one("SELECT action FROM parent_prompts WHERE chat_id=10 AND message_id=500")[0] == "closed"

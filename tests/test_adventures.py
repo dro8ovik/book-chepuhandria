@@ -169,7 +169,7 @@ def test_version_one_to_two_migration_keeps_existing_rows(tmp_path):
     for _ in range(2):
         opened = Store(path)
         try:
-            assert opened.one("PRAGMA user_version")[0] == 5
+            assert opened.one("PRAGMA user_version")[0] == 6
             assert tuple(opened.one("SELECT * FROM message_routes")) == (10, 78, 4)
             assert opened.owner(10, 4)["name"] == "Лис"
             assert opened.one("SELECT thread_id FROM admin_topics")[0] == 101
@@ -253,7 +253,7 @@ async def test_game_start_invite_only_notifies_parent(store):
             msg = update(10, f"/start adventure_{token}")
             await dp.feed_update(game, msg)
             await dp.feed_update(game, msg)
-            game.session.make_request.assert_not_awaited()
+            game.session.make_request.assert_awaited_once()
             assert store.one("SELECT account_id FROM adventure_connections")[0] == 10
             calls = [c.args[1] for c in parent.session.make_request.await_args_list]
             assert len(calls) == 1 and isinstance(calls[0], SendMessage)

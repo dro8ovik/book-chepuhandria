@@ -1,3 +1,4 @@
+import logging
 import secrets
 import time
 
@@ -10,9 +11,12 @@ from .invitations import Invitations
 from .messaging import REJECTED
 from .enrollment import child_labels
 from .participation import DELETE_TTL_MINUTES, Participation
-from .terms import ADULT_TERMS, ADULT_TERMS_VERSION, HOSTS_INTRO, INTRO, TERMS, TERMS_VERSION, has_current_consent
+from .terms import ADULT_TERMS, ADULT_TERMS_VERSION, HOSTS_INTRO, TERMS, TERMS_VERSION, has_current_consent
 from .topics import create_topic, sync_topic_titles
 from .welcome import welcome_child
+
+
+navigation = logging.getLogger("chepuhandria.navigation")
 
 
 def keyboard(*buttons):
@@ -69,7 +73,7 @@ class Participant:
                                     reply_markup=keyboard(("Согласен / согласна", accept), ("Не сейчас", decline)))
 
     async def intro(self, chat_id, first=False):
-        await self.say(chat_id, INTRO)
+        navigation.info("parent.welcome.render")
         buttons = self.main_buttons()
         if self.config.hosts_photo:
             try:
@@ -83,6 +87,10 @@ class Participant:
         await self.say(chat_id, HOSTS_INTRO, *buttons)
 
     async def start(self, chat_id, payload=""):
+        if not payload and self.store.one("SELECT 1 FROM parents WHERE telegram_id=? AND welcomed=1", chat_id):
+            navigation.info("parent.start.returning")
+            await self.open_menu(chat_id)
+            return
         if payload.startswith("invite_"):
             await self.claim(chat_id, payload.removeprefix("invite_"))
             return
@@ -100,6 +108,7 @@ class Participant:
             await self.open_menu(chat_id)
 
     async def open_menu(self, chat_id, prompt=None):
+        navigation.info("parent.menu.transition")
         self.adventures.close_input(chat_id)
         self.store.write(
             """UPDATE adventure_wizards SET nonce=?,delete_pending=0 WHERE run_id IN
@@ -120,7 +129,9 @@ class Participant:
         await self.menu(chat_id, prompt)
 
     async def menu(self, chat_id, prompt=None):
-        await self.screen(chat_id, "С чего начнём?", *self.main_buttons(), prompt=prompt)
+        screen = await self.screen(chat_id, "С чего начнём?", *self.main_buttons(), prompt=prompt)
+        await self.adventures.focus(chat_id, screen)
+        navigation.info("parent.menu.rendered")
 
     async def children(self, chat_id, parent, prompt=None):
         children = self.store.all(
@@ -163,6 +174,12 @@ class Participant:
                            ("Моя семья", "children"))
             return
         if data.startswith("shop:"):
+            if len(action) > 1 and action[1] in ("read", "right_read", "save_read") and prompt:
+                recent = self.store.one("SELECT message_id FROM parent_screens WHERE chat_id=?", chat_id)
+                if not recent or recent["message_id"] != prompt.message_id:
+                    await self.clear_buttons(prompt)
+                    await self.say(chat_id, "Эта карточка уже закрыта. Откройте приключение ещё раз.")
+                    return
             self.adventures.close_input(chat_id)
             await self.shop.callback(chat_id, data, prompt)
         elif data.startswith("wiz:"):

@@ -70,3 +70,18 @@ BEGIN
     UPDATE parent_prompts SET action='closed',item='',run_id=NULL,child_id=NULL WHERE child_id=OLD.id;
 END;
 """
+
+READING_SCHEMA = """
+ALTER TABLE purchase_intents ADD COLUMN reading TEXT CHECK(reading IN ('familiar','together'));
+ALTER TABLE orders ADD COLUMN reading TEXT CHECK(reading IN ('familiar','together'));
+ALTER TABLE participation_rights ADD COLUMN reading TEXT CHECK(reading IN ('familiar','together'));
+CREATE TABLE reading_choices (
+    buyer_id INTEGER NOT NULL REFERENCES parents(id),
+    version_id INTEGER NOT NULL REFERENCES adventure_versions(id),
+    reading TEXT NOT NULL CHECK(reading IN ('familiar','together')),
+    PRIMARY KEY(buyer_id,version_id)
+);
+CREATE TABLE adventure_intro_attempts (
+    run_id INTEGER PRIMARY KEY REFERENCES adventure_runs(id) ON DELETE CASCADE
+);
+"""

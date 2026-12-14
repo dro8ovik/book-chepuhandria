@@ -178,6 +178,10 @@ class Enrollment:
     def questions(self, run):
         content = json.loads(run["content"])
         questions = list(content.get("questions", []))
+        reading = self.store.one("SELECT reading FROM participation_rights WHERE run_id=?", run["id"])
+        if reading and reading["reading"]:
+            historic = {key for _, key in self.question_rows(run["id"])}
+            return [q for q in questions if q["key"] not in ("read", "reading_mode", "_reading_mode") or q["key"] in historic]
         if content.get("ask_reading_mode") and not any(q["key"] in ("read", "reading_mode") for q in questions):
             questions.append({"key": "_reading_mode", "type": "single", "text": "Как будете читать?",
                               "options": ["Читаем вместе с Котом", "Книга уже знакома"]})

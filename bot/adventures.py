@@ -59,6 +59,8 @@ def validate_content(data):
             or any(not text_field(option, 55) for option in options) or len(set(options)) != len(options)
         ):
             raise ValueError("Проверьте варианты ответа.")
+    if type(data.get("subtitle_includes_duration", False)) is not bool:
+        raise ValueError("Проверьте параметр subtitle_includes_duration.")
     if type(data.get("commercial", False)) is not bool:
         raise ValueError("Параметр commercial должен быть логическим.")
     if data.get("stars") is not None and (type(data["stars"]) is not int or not 1 <= data["stars"] <= 10000):

@@ -29,7 +29,7 @@ async def test_start_intro_and_menu_via_aiogram_dispatcher(store):
             "update_id": 1, "message": message(1, user, "/start"),
         }))
         methods = [call.args[1] for call in session.make_request.await_args_list]
-        assert [type(method) for method in methods] == [SendMessage, SendMessage]
+        assert [type(method) for method in methods] == [SendMessage]
         button = methods[-1].reply_markup.inline_keyboard[0][0]
         assert button.text == "Выбрать приключение"
         await dp.feed_update(bot, Update.model_validate({
@@ -39,7 +39,7 @@ async def test_start_intro_and_menu_via_aiogram_dispatcher(store):
             },
         }))
         assert isinstance(session.make_request.await_args_list[-2].args[1], AnswerCallbackQuery)
-        assert session.make_request.await_args.args[1].text == "В библиотеке пока нет открытых приключений."
+        assert session.make_request.await_args.args[1].text == "Приключений пока нет."
         assert not any(isinstance(call.args[1], CopyMessage) for call in session.make_request.await_args_list)
 
 

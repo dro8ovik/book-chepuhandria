@@ -220,7 +220,7 @@ def test_v2_upgrade_keeps_partial_answers_and_retires_previous_buttons(tmp_path)
     updated = Store(path)
     try:
         flow = Enrollment(Adventures(updated, lambda: 100))
-        assert updated.one("PRAGMA user_version")[0] == 5
+        assert updated.one("PRAGMA user_version")[0] == 6
         assert flow.question_rows(1) == {(1, "read"): 1}
         assert flow.missing(flow.service.run(10, 1))[1]["key"] == "choices"
         assert updated.one("SELECT action FROM parent_prompts WHERE message_id=500")[0] == "closed"
@@ -250,7 +250,7 @@ async def test_new_parent_completes_first_adventure_without_an_existing_profile(
     service.publish("castle", content())
     store.bind_bots(123, 456)
     ui = ui_for(store, service)
-    ui.adventures.game_bot = NS(id=456, me=AsyncMock(return_value=NS(username="test_cat")))
+    ui.adventures.game_bot = NS(id=456, me=AsyncMock(return_value=NS(username="test_cat")), send_message=AsyncMock())
     await ui.start(10)
     await press(ui, "Выбрать приключение")
     await press(ui, "Путешествие")

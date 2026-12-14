@@ -76,13 +76,17 @@ def dispatcher(store, bot, config, game_bot=None):
     private.message.filter(F.chat.type == "private", F.from_user.id == F.chat.id)
     private.callback_query.filter(F.message.chat.type == "private", F.from_user.id == F.message.chat.id)
 
-    @private.message(CommandStart())
+    @private.message(CommandStart(ignore_case=True))
     async def start(message, command):
+        log.info("parent.command.start")
         await ui.start(message.chat.id, command.args or "")
 
-    @private.message(Command("menu"))
+    @private.message(Command("menu", ignore_case=True))
     async def menu(message):
-        if store.one("SELECT 1 FROM chat_bindings WHERE telegram_id=? AND mode='separate'", message.chat.id):
+        log.info("parent.command.menu")
+        if not store.one("SELECT 1 FROM parents WHERE telegram_id=?", message.chat.id) and store.one(
+            "SELECT 1 FROM chat_bindings WHERE telegram_id=? AND mode='separate'", message.chat.id,
+        ):
             return
         store.parent(message.chat.id)
         await ui.open_menu(message.chat.id)

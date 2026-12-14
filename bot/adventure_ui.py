@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import UTC, date, datetime
 from urllib.parse import urlencode
 
@@ -7,6 +8,10 @@ from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup
 
 from .adventures import Adventures, text_field
 from .wizard_ui import WizardMenu
+from .terms import INTRO
+from .messaging import REJECTED
+
+navigation = logging.getLogger("chepuhandria.navigation")
 
 
 STATUSES = {
@@ -119,8 +124,8 @@ class AdventureMenu:
             buttons.append(("Назад", f"ad:catalog:{max(0, offset - 8)}"))
         if len(entries) > 8:
             buttons.append(("Дальше", f"ad:catalog:{offset + 8}"))
-        await self.show(chat, "В моей библиотеке немало любопытных историй. Некоторые из них заслуживают отдельного расследования.\n\n"
-                        "Какое дело Вас заинтересует?" if entries else "В библиотеке пока нет открытых приключений.",
+        navigation.info("parent.catalog.render")
+        await self.show(chat, "Выберите книжное приключение" if entries else "Приключений пока нет.",
                         buttons + [("Назад", "menu")], prompt)
 
     async def card(self, chat, ident, prompt):
@@ -129,48 +134,55 @@ class AdventureMenu:
             return
         content = json.loads(version["content"])
         from html import escape
+        from .participant import keyboard
 
-        def shortened(value, limit):
-            raw = value.encode("utf-16-le")
-            return value if len(raw) <= limit * 2 else raw[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
-
-        books = "\n".join(f"{book['title']}, {book['author']}" for book in content["books"])
+        navigation.info("parent.card.render")
+        authors = ", ".join(dict.fromkeys(book["author"] for book in content["books"]))
         age = f"{content['age'][0]}–{content['age'][1]} лет"
-        paragraphs = [escape(content["subtitle"])] if content.get("subtitle") else []
-        paragraphs += [escape(shortened(content["description"], 1200))]
-        for key in ("includes", "spoilers", "participation_terms"):
-            if content.get(key):
-                paragraphs.append(escape(shortened(content[key], 650)))
-        paragraphs.extend([escape(shortened(books, 360)), f"Продолжительность {content['days']} дней.\nРекомендованный возраст {age}."])
-        buttons = [("Назад", "ad:catalog:0")]
+        subtitle = content.get("subtitle")
+        parts = [f"<b>{escape(version['title'])}</b>", escape(authors[:190])]
+        if subtitle:
+            parts.append(escape(subtitle.rstrip(".") + "."))
+        text = "\n\n".join(parts)
+        if not subtitle or not content.get("subtitle_includes_duration"):
+            text += f"\nПродолжительность: {content['days']} дней."
+        text += f"\nРекомендуемый возраст: {age}."
         if content.get("commercial"):
             price = content.get("stars")
             if price:
-                paragraphs.append(f"Стоимость {price} Telegram Stars.")
-            if not price or not self.ui.shop.enabled:
-                paragraphs.append("Продажи пока не открыты.")
-            else:
-                buttons.insert(0, ("Хочу в приключение!", f"shop:offer:{ident}"))
+                text += f"\nТестовая стоимость: {price} Telegram Stars."
+            elif not self.ui.shop.enabled:
+                text += "\nПродажи пока не открыты."
+            text += "\n\nУчастник приключения уже знаком с этой книгой?"
+            buttons = self.ui.shop.reading_buttons("read", ident, "ad:catalog:0")
         else:
-            buttons.insert(0, ("Для одного ребёнка", f"ad:pick:{ident}:i"))
+            buttons = [("Для одного ребёнка", f"ad:pick:{ident}:i"), ("Назад", "ad:catalog:0")]
         if content.get("cover"):
             try:
-                await self.bot.send_photo(chat, content["cover"])
-            except TelegramAPIError:
+                screen = await self.bot.send_photo(chat, content["cover"], caption=text, parse_mode="HTML",
+                                                   reply_markup=keyboard(*buttons))
+                if getattr(screen, "message_id", None) != getattr(prompt, "message_id", None):
+                    await self.ui.clear_buttons(prompt)
+                await self.focus(chat, screen)
+                return
+            except REJECTED:
                 pass
-        body = "\n\n".join(paragraphs)
-        screen = await self.ui.screen(chat, f"<b>{escape(version['title'])}</b>\n\n{body}",
-                                      *buttons, prompt=prompt, parse_mode="HTML")
+            except TelegramAPIError:
+                return
+        if content.get("commercial") and prompt:
+            await self.ui.clear_buttons(prompt)
+            prompt = None
+        screen = await self.ui.screen(chat, text, *buttons, prompt=prompt, parse_mode="HTML")
         await self.focus(chat, screen)
 
     async def list_runs(self, chat, history, child_id=0, prompt=None, offset=0):
-        states = ("completed", "cancelled", "") if history else ("draft", "ready", "paused")
+        navigation.info("parent.adventures.render")
         runs = self.store.all(
             """SELECT r.id,r.status,r.kind,v.title,c.account_id FROM adventure_runs r JOIN parents p ON p.id=r.parent_id
                JOIN adventure_versions v ON v.id=r.version_id LEFT JOIN adventure_connections c ON c.run_id=r.id
-               WHERE p.telegram_id=? AND r.status IN (?, ?, ?)
+               WHERE p.telegram_id=? AND (?=0 OR r.status IN ('completed','cancelled'))
                AND (?=0 OR EXISTS(SELECT 1 FROM adventure_members m WHERE m.run_id=r.id AND m.child_id=?))
-               ORDER BY r.id DESC LIMIT 9 OFFSET ?""", chat, *states, child_id, child_id, offset,
+               ORDER BY (r.status IN ('completed','cancelled')), r.id DESC LIMIT 9 OFFSET ?""", chat, history, child_id, child_id, offset,
         )
         title = "История приключений" if history else "Мои приключения"
         _, labels = self.wizard.labels(chat)
@@ -184,7 +196,8 @@ class AdventureMenu:
             short_names = " и ".join(labels.get(c["id"], c["name"]).split(", ", 1)[0]
                                      + (" · " + labels[c["id"]].split(" · ", 1)[1]
                                         if " · " in labels.get(c["id"], "") else "") for c in members)
-            buttons.append((f"{row['title'][:23]} · {short_names[:25]} · {kind}", f"ad:run:{row['id']}"))
+            action = "Продолжить оформление" if row["status"] == "draft" or (row["status"] == "ready" and row["account_id"] is None) else "Открыть приключение"
+            buttons.append((f"{action}: {row['title'][:25]} / {short_names[:20]}", f"ad:run:{row['id']}"))
             if row["status"] == "draft" and not self.store.one("SELECT 1 FROM participation_rights WHERE run_id=?", row["id"]):
                 buttons.append((f"Управление: {short_names[:35]}", f"ad:draft_settings:{row['id']}"))
         page = "history" if history else "mine"
@@ -192,14 +205,14 @@ class AdventureMenu:
             purchases = self.ui.shop.buttons(chat)
             if purchases:
                 buttons = purchases + buttons
-                lines.insert(0, "Здесь можно продолжить покупку или выбрать участника оплаченного приключения.")
+                lines.insert(0, "Здесь можно начать оформление полученного приключения или вернуться к покупке.")
         if not history and not child_id and offset == 0 and self.wizard.state.selection(chat):
             buttons.insert(0, ("Продолжить выбор участников", "wiz:selection"))
         if offset:
             buttons.append(("Назад", f"ad:{page}:{child_id}:{max(0, offset - 8)}"))
         if len(runs) > 8:
             buttons.append(("Дальше", f"ad:{page}:{child_id}:{offset + 8}"))
-        await self.show(chat, title + "\n\n" + ("\n\n".join(lines) or "Пока здесь пусто."),
+        await self.show(chat, title + "\n\n" + ("\n\n".join(lines) or "Когда Вы выберете приключение, оно появится здесь."),
                         buttons + [("В меню", "menu")], prompt)
 
     @staticmethod
@@ -373,7 +386,16 @@ class AdventureMenu:
         token = payload.removeprefix("adventure_")
         if token == payload:
             return
-        if self.service.link_state(token, chat, self.game_bot.id):
+        state = self.service.link_state(token, chat, self.game_bot.id)
+        if state == "connected":
+            entry = self.store.one(
+                "SELECT c.run_id,p.telegram_id FROM adventure_connections c JOIN adventure_runs r ON r.id=c.run_id "
+                "JOIN parents p ON p.id=r.parent_id WHERE c.bot_id=? AND c.account_id=?", self.game_bot.id, chat,
+            )
+            if entry:
+                await self.send_intro(entry["telegram_id"], entry["run_id"])
+            return
+        if state:
             return
         result = self.service.redeem(token, chat, self.game_bot.id)
         if not result:
@@ -398,8 +420,27 @@ class AdventureMenu:
                               ("Подтвердить", f"ad:yes:{request}"), ("Отклонить", f"ad:no:{request}"))
             await self.focus(owner, notice)
         else:
+            await self.send_intro(owner, run)
             await self.retire_screen(owner)
             await self.details(owner, run, notice="Готово! Чат с Чёрным Котом подключён.")
+
+    async def send_intro(self, owner, ident):
+        if not self.game_bot:
+            return
+        with self.store.transaction() as db:
+            run = self.service.run(owner, ident)
+            if not self.service.connectable(run):
+                return
+            connection = self.store.one(
+                "SELECT account_id FROM adventure_connections WHERE run_id=? AND bot_id=?", ident, self.game_bot.id,
+            )
+            if not connection or not db.execute("INSERT OR IGNORE INTO adventure_intro_attempts VALUES (?)", (ident,)).rowcount:
+                return
+        try:
+            await self.game_bot.send_message(connection["account_id"], INTRO)
+        except TelegramAPIError:
+            # An unconfirmed delivery must not produce a second introductory letter.
+            navigation.warning("game.intro.delivery_unconfirmed")
 
     async def callback(self, chat, data, prompt):
         _, action, *args = data.split(":")
@@ -409,6 +450,8 @@ class AdventureMenu:
         if action in ("yes", "no") and len(args) == 1:
             pending = self.store.one("SELECT run_id FROM adventure_invites WHERE request=?", args[0])
             if self.game_bot and pending and self.service.decide(chat, args[0], action == "yes", self.game_bot.id):
+                if action == "yes":
+                    await self.send_intro(chat, pending["run_id"])
                 await self.details(chat, pending["run_id"], prompt,
                                    "Готово! Чат с Чёрным Котом подключён." if action == "yes" else "Подключение отклонено.")
             else:

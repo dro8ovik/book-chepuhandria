@@ -95,6 +95,8 @@ def test_one_right_one_run_free_right_and_refund_isolation(store):
     assert service.pre_checkout(10, order["payload"], 10, "XTR", "q")
     right = service.paid(10, order["payload"], 10, "XTR", "payment")
     free = service.grant(10, version)
+    assert service.save_right_reading(10, right, "familiar")
+    assert service.save_right_reading(10, free, "together")
     run = service.assign(10, right, child)
     free_run = service.assign(10, free, other)
     assert run and free_run and free_run != run
@@ -147,6 +149,7 @@ async def test_sandbox_only_invoice_no_profile_before_payment_and_dispatch_repla
         production.session.make_request.assert_not_awaited()
     async with Bot("123:fake", session=api_session()) as bot:
         ui = Participant(store, bot, config())
+        assert service.choose_reading(10, version, "familiar")
         stamp = service.prepare_offer(10, version, TERMS)
         await ui.shop.callback(10, f"shop:buy:{version}:{stamp}", None)
         sent = bot.session.make_request.await_args.args[1]
@@ -167,13 +170,13 @@ async def test_sandbox_only_invoice_no_profile_before_payment_and_dispatch_repla
         }})
         await dp.feed_update(bot, event)
         last = [c.args[1] for c in bot.session.make_request.await_args_list if isinstance(c.args[1], SendMessage)][-1]
-        assert "кого я имею честь пригласить" in last.text
+        assert "Кто отправится в приключение?" in last.text
         assert not any(button.text == "Продолжить" for row in last.reply_markup.inline_keyboard for button in row)
         before = bot.session.make_request.await_count
         await dp.feed_update(bot, event)
         assert bot.session.make_request.await_count == before
         await ui.shop.callback(10, f"shop:buy:{version}:{stamp}", None)
-        assert store.one("SELECT count(*) FROM orders")[0] == 1
+        assert store.one("SELECT count(*) FROM orders WHERE state='paid'")[0] == 1
         assert store.one("SELECT count(*) FROM participation_rights")[0] == 1
 
 
@@ -182,6 +185,7 @@ async def test_sandbox_only_invoice_no_profile_before_payment_and_dispatch_repla
 async def test_paid_registration_resumes_and_gates_consent_by_age(store, role, age, wrong):
     service, version, _ = setup(store)
     right = service.grant(10, version)
+    assert service.save_right_reading(10, right, "familiar")
     bot = AsyncMock()
     messages = iter(range(500, 600))
 
@@ -204,7 +208,7 @@ async def test_paid_registration_resumes_and_gates_consent_by_age(store, role, a
     assert assigned["run_id"] is not None
     assert store.one("SELECT age FROM children")[0] == int(age)
     assert store.one("SELECT role FROM profile_roles")[0] == role
-    assert "знакомы ли Вы" in bot.send_message.await_args.args[1]
+    assert "Разрешение на общение" in bot.send_message.await_args.args[1]
     assert store.one("SELECT count(*) FROM adventure_runs")[0] == 1
     assert not store.all("SELECT * FROM admin_topics")
 
@@ -225,7 +229,7 @@ def test_rebuild_keeps_v4_routes_children_and_ever_used_ids(tmp_path):
         """)
     store = Store(path)
     try:
-        assert store.one("PRAGMA user_version")[0] == 5
+        assert store.one("PRAGMA user_version")[0] == 6
         assert not store.all("PRAGMA foreign_key_check")
         assert store.one("SELECT child_id FROM message_routes WHERE message_id=900")[0] == 15
         store.write("INSERT INTO children(parent_id,name,age,mode) VALUES (1,'Я',42,'shared')")
@@ -255,7 +259,7 @@ async def test_payment_survives_telegram_failure_and_remains_visible(store):
         try:
             restarted = Participant(new_store, bot, config())
             buttons = restarted.shop.buttons(10)
-            assert len(buttons) == 1 and "Оплачено" in buttons[0][0]
+            assert len(buttons) == 1 and "Начать оформление" in buttons[0][0]
             assert restarted.shop.buttons(20) == []
         finally:
             new_store.db.close()

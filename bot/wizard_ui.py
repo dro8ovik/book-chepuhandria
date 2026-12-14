@@ -1,9 +1,11 @@
 import json
+import logging
 from datetime import UTC, date, datetime, timedelta
 
 from .enrollment import Enrollment, child_labels
 
 BACK = ("В меню", "menu")
+navigation = logging.getLogger("chepuhandria.navigation")
 
 
 
@@ -55,6 +57,7 @@ class WizardMenu:
         flow = self.state.ensure(run)
         action = lambda key: f"wiz:{key}:{ident}:{flow['nonce']}"
         step = flow["step"]
+        navigation.info("parent.enrollment.step_%s", step)
         if step == 1:
             pick = self.state.selection(chat)
             if not pick or pick["run_id"] != ident:

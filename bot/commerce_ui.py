@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import secrets
 
@@ -8,6 +9,8 @@ from aiogram.types import LabeledPrice
 
 from .commerce import Commerce
 from .terms import ADULT_TERMS_VERSION, TERMS_VERSION
+
+navigation = logging.getLogger("chepuhandria.navigation")
 
 
 class Shop:
@@ -50,9 +53,38 @@ class Shop:
                JOIN parents p ON p.id=o.buyer_id WHERE p.telegram_id=? AND o.state IN ('open','checking')
                ORDER BY o.id DESC LIMIT 12""", chat,
         )
-        return ([(f"{row['title'][:28]} {'Оплачено' if row['order_id'] else 'Приглашение'}",
+        return ([(f"Начать оформление: {row['title'][:35]}",
                   f"shop:right:{row['id']}") for row in rows]
                 + [(f"{row['title'][:26]} Покупка не завершена", f"shop:order:{row['id']}") for row in orders])
+
+    @staticmethod
+    def reading_buttons(action, ident, back):
+        return [("Уже читали", f"shop:{action}:{ident}:familiar"),
+                ("Пока не читали", f"shop:{action}:{ident}:together"), ("Назад", back)]
+
+    @staticmethod
+    def needs_reading(right):
+        return right["reading"] is None and json.loads(right["content"]).get("commercial", False)
+
+    async def after_reading(self, chat, version, prompt):
+        if right := self.service.unassigned(chat, version):
+            if self.service.reading_choice(chat, version) == "together":
+                entry = self.service.right(chat, right["id"])
+                if self.needs_reading(entry):
+                    await self.spoilers(chat, f"shop:save_read:{right['id']}:together", f"ad:card:{version}", None)
+                    return
+            elif self.needs_reading(self.service.right(chat, right["id"])):
+                self.service.save_right_reading(chat, right["id"], "familiar")
+            await self.choose(chat, right["id"])
+            return
+        if self.service.reading_choice(chat, version) == "together":
+            await self.spoilers(chat, f"shop:offer:{version}", f"ad:card:{version}", None)
+        else:
+            await self.offer(chat, version, None)
+
+    async def spoilers(self, chat, proceed, back, prompt):
+        await self.ui.adventures.show(chat, "В письмах могут быть спойлеры. Если это Вас устраивает, можно продолжить.",
+                                      [("Продолжить", proceed), ("Назад", back)], prompt)
 
     async def offer(self, chat, ident, prompt):
         v = self.service.offer(ident)
@@ -61,8 +93,12 @@ class Shop:
                               ("В библиотеку", "ad:catalog:0"))
             return
         content = json.loads(v["content"])
+        if not self.service.reading_choice(chat, ident):
+            await self.ui.adventures.card(chat, ident, prompt)
+            return
         if not self.enabled or not content.get("commercial") or not content.get("stars"):
-            await self.ui.say(chat, "Продажи этого приключения пока не открыты.", ("Назад", f"ad:card:{ident}"))
+            await self.ui.adventures.show(chat, "Продажи пока не открыты. Если приключение уже Ваше, его можно оформить.",
+                                          [("Мои приключения", "ad:mine:0"), ("Назад", f"ad:card:{ident}")], prompt)
             return
         stamp = self.service.prepare_offer(chat, ident, self.config.purchase_terms)
         await self.ui.adventures.show(
@@ -125,16 +161,26 @@ class Shop:
             else:
                 await self.ui.say(chat, "Это право уже было использовано. Если нужна помощь, напишите нам через /paysupport.")
             return
+        navigation.info("parent.enrollment.open")
+        if self.needs_reading(right):
+            await self.ui.adventures.show(
+                chat, f"{right['title']}\n\nУчастник приключения уже знаком с этой книгой?",
+                self.reading_buttons("right_read", right_id, "ad:mine:0"), prompt,
+            )
+            return
         rows, labels = self.ui.adventures.wizard.labels(chat)
         buttons = [(labels[child["id"]], f"shop:assign:{right_id}:{child['id']}") for child in rows]
         buttons.extend([("Мой ребёнок", f"shop:register:{right_id}:minor"),
                         ("Я сам / сама", f"shop:register:{right_id}:self"), ("Позже", "ad:mine:0")])
         await self.ui.adventures.show(
-            chat, "Превосходно! Дело обещает быть чрезвычайно интересным. "
-            "Позвольте узнать, кого я имею честь пригласить в свой замок?", buttons, prompt,
+            chat, "Кто отправится в приключение?", buttons, prompt,
         )
 
     async def assign(self, chat, right_id, child, prompt=None):
+        right = self.service.right(chat, right_id)
+        if right and self.needs_reading(right) and right["assigned_at"] is None:
+            await self.choose(chat, right_id, prompt)
+            return
         if entry := self.service.assign(chat, right_id, child):
             await self.ui.adventures.details(chat, entry, prompt)
         else:
@@ -146,6 +192,9 @@ class Shop:
         right = self.service.right(chat, right_id) if right_id else None
         if (right_id and (not right or right["state"] != "valid" or right["assigned_at"] is not None)
                 or role not in ("minor", "self")):
+            return
+        if right and self.needs_reading(right):
+            await self.choose(chat, right_id, prompt)
             return
         self.ui.adventures.close_input(chat)
         await self.ui.adventures.retire_screen(chat)
@@ -177,7 +226,16 @@ class Shop:
         if not re.fullmatch(r"[0-9]{1,18}", ident):
             return
         ident = int(ident)
-        if action == "offer":
+        if action == "read" and len(args) == 1 and self.service.choose_reading(chat, ident, args[0]):
+            await self.after_reading(chat, ident, prompt)
+        elif action == "right_read" and len(args) == 1 and args[0] == "together":
+            right = self.service.right(chat, ident)
+            if right and right["assigned_at"] is None and right["state"] == "valid" and self.needs_reading(right):
+                await self.spoilers(chat, f"shop:save_read:{ident}:together", f"shop:right:{ident}", None)
+        elif action in ("right_read", "save_read") and len(args) == 1:
+            self.service.save_right_reading(chat, ident, args[0])
+            await self.choose(chat, ident)
+        elif action == "offer":
             await self.offer(chat, ident, prompt)
         elif action == "buy" and len(args) == 1 and self.enabled:
             order = self.service.checkout(chat, ident, self.config.purchase_terms, args[0], once=True)

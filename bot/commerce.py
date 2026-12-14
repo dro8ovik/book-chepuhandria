@@ -27,12 +27,55 @@ class Commerce:
                WHERE o.id=? AND p.telegram_id=?""", ident, buyer,
         )
 
+    def reading_choice(self, buyer, version_id):
+        row = self.store.one(
+            """SELECT c.reading FROM reading_choices c JOIN parents p ON p.id=c.buyer_id
+               WHERE p.telegram_id=? AND c.version_id=?""", buyer, version_id,
+        )
+        return row["reading"] if row else None
+
+    def choose_reading(self, buyer, version_id, reading):
+        if reading not in ("familiar", "together") or not self.offer(version_id):
+            return False
+        with self.store.transaction() as db:
+            changed = db.execute(
+                """INSERT OR REPLACE INTO reading_choices
+                   SELECT id,?,? FROM parents WHERE telegram_id=?""", (version_id, reading, buyer),
+            ).rowcount
+            if changed:
+                db.execute(
+                    """UPDATE orders SET state='cancelled' WHERE version_id=? AND state='open'
+                       AND reading IS NOT ? AND buyer_id=(SELECT id FROM parents WHERE telegram_id=?)""",
+                    (version_id, reading, buyer),
+                )
+                db.execute(
+                    """DELETE FROM purchase_intents WHERE version_id=? AND order_id IS NULL AND
+                       buyer_id=(SELECT id FROM parents WHERE telegram_id=?)""", (version_id, buyer),
+                )
+            return bool(changed)
+
+    def unassigned(self, buyer, version_id):
+        return self.store.one(
+            """SELECT r.* FROM participation_rights r JOIN parents p ON p.id=r.buyer_id
+               WHERE p.telegram_id=? AND r.version_id=? AND r.assigned_at IS NULL AND r.state='valid'
+               ORDER BY r.id LIMIT 1""", buyer, version_id,
+        )
+
+    def save_right_reading(self, buyer, right_id, reading):
+        if reading not in ("familiar", "together"):
+            return False
+        return bool(self.store.write(
+            """UPDATE participation_rights SET reading=? WHERE id=? AND assigned_at IS NULL
+               AND reading IS NULL AND state='valid' AND buyer_id=(SELECT id FROM parents WHERE telegram_id=?)""",
+            reading, right_id, buyer,
+        ))
+
     def prepare_offer(self, buyer, version_id, terms):
         token = secrets.token_urlsafe(16)
         self.store.write(
-            """INSERT OR REPLACE INTO purchase_intents(buyer_id,version_id,token,revision)
-               SELECT id,?,?,? FROM parents WHERE telegram_id=?""",
-            version_id, token, hashlib.sha256(terms.encode()).hexdigest(), buyer,
+            """INSERT OR REPLACE INTO purchase_intents(buyer_id,version_id,token,revision,reading)
+               SELECT id,?,?,?,? FROM parents WHERE telegram_id=?""",
+            version_id, token, hashlib.sha256(terms.encode()).hexdigest(), self.reading_choice(buyer, version_id), buyer,
         )
         return token
 
@@ -44,6 +87,7 @@ class Commerce:
             parent = self.store.one("SELECT id FROM parents WHERE telegram_id=?", buyer)
             if not parent:
                 return None
+            reading = None
             if once:
                 intent = self.store.one(
                     "SELECT * FROM purchase_intents WHERE buyer_id=? AND version_id=? AND token=? AND revision=?",
@@ -53,6 +97,7 @@ class Commerce:
                     return None
                 if intent["order_id"] is not None:
                     return intent["order_id"]
+                reading = intent["reading"]
             offer = self.offer(version_id)
             if not offer:
                 return None
@@ -61,21 +106,21 @@ class Commerce:
             if not details.get("commercial") or type(price) is not int or not 1 <= price <= 10000:
                 return None
             existing = self.store.one(
-                "SELECT id,terms_revision,state FROM orders WHERE buyer_id=? AND version_id=? AND state IN ('open','checking')",
+                "SELECT id,terms_revision,state,reading FROM orders WHERE buyer_id=? AND version_id=? AND state IN ('open','checking')",
                 parent["id"], version_id,
             )
             order_id = None
             if existing:
-                if existing["state"] == "checking" or existing["terms_revision"] == revision:
+                if existing["state"] == "checking" or (existing["terms_revision"] == revision and existing["reading"] == reading):
                     order_id = existing["id"]
                 else:
                     db.execute("UPDATE orders SET state='cancelled' WHERE id=?", (existing["id"],))
             if order_id is None:
                 db.execute("INSERT OR IGNORE INTO purchase_terms VALUES (?,?)", (revision, terms))
                 order_id = db.execute(
-                    """INSERT INTO orders(buyer_id,version_id,amount,currency,terms_revision,payload,state,created_at)
-                       VALUES (?,?,?,'XTR',?,?,'open',?) RETURNING id""",
-                    (parent["id"], version_id, price, revision, "stars_" + secrets.token_urlsafe(24), int(self.clock())),
+                    """INSERT INTO orders(buyer_id,version_id,amount,currency,terms_revision,payload,state,created_at,reading)
+                       VALUES (?,?,?,'XTR',?,?,'open',?,?) RETURNING id""",
+                    (parent["id"], version_id, price, revision, "stars_" + secrets.token_urlsafe(24), int(self.clock()), reading),
                 ).fetchone()[0]
             if once:
                 db.execute("UPDATE purchase_intents SET order_id=? WHERE buyer_id=?", (order_id, parent["id"]))
@@ -121,8 +166,8 @@ class Commerce:
                 return None
             db.execute("UPDATE orders SET state='paid' WHERE id=?", (order["id"],))
             return db.execute(
-                "INSERT INTO participation_rights(buyer_id,version_id,order_id) VALUES (?,?,?) RETURNING id",
-                (order["buyer_id"], order["version_id"], order["id"]),
+                "INSERT INTO participation_rights(buyer_id,version_id,order_id,reading) VALUES (?,?,?,?) RETURNING id",
+                (order["buyer_id"], order["version_id"], order["id"], order["reading"]),
             ).fetchone()[0]
 
     def cancel(self, buyer, order_id):
@@ -143,7 +188,7 @@ class Commerce:
 
     def right(self, buyer, right_id):
         return self.store.one(
-            """SELECT r.*,v.title,v.product_id FROM participation_rights r JOIN parents p ON p.id=r.buyer_id
+            """SELECT r.*,v.title,v.product_id,v.content FROM participation_rights r JOIN parents p ON p.id=r.buyer_id
                JOIN adventure_versions v ON v.id=r.version_id WHERE p.telegram_id=? AND r.id=?""", buyer, right_id,
         )
 
@@ -156,6 +201,8 @@ class Commerce:
                 return right["run_id"] if self.store.one(
                     "SELECT 1 FROM adventure_members WHERE run_id=? AND child_id=?", right["run_id"], child_id,
                 ) else None
+            if right["reading"] is None and json.loads(right["content"]).get("commercial"):
+                return None
             child = self.store.owner(buyer, child_id)
             if not child or child["status"] == "deleting" or not has_current_consent(self.store, child_id):
                 return None
@@ -171,8 +218,8 @@ class Commerce:
                 return None
             now = int(self.clock())
             run_id = db.execute(
-                """INSERT INTO adventure_runs(parent_id,version_id,kind,mode,created_at)
-                   VALUES (?,?,'individual','shared',?) RETURNING id""", (right["buyer_id"], right["version_id"], now),
+                """INSERT INTO adventure_runs(parent_id,version_id,kind,mode,created_at,reading)
+                   VALUES (?,?,'individual','shared',?,?) RETURNING id""", (right["buyer_id"], right["version_id"], now, right["reading"] or "together"),
             ).fetchone()[0]
             db.execute("INSERT INTO adventure_members VALUES (?,?)", (run_id, child_id))
             db.execute("UPDATE participation_rights SET run_id=?,assigned_at=? WHERE id=?", (run_id, now, right_id))

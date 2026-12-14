@@ -82,6 +82,9 @@ def main():
             if not run:
                 parser.error("Прохождение не найдено.")
             print(f"{run['title']} | {run['status']} | {run['local_date'] or 'начало по договорённости'}")
+            reading = store.one("SELECT reading FROM participation_rights WHERE run_id=?", args.run)
+            if reading and reading["reading"]:
+                print("Знакомство с книгой: " + ("Уже читали" if reading["reading"] == "familiar" else "Пока не читали"))
             questions = {q["key"]: q for q in json.loads(run["content"]).get("questions", [])}
             for child in service.members(args.run):
                 print(f"\n{child['name']}, {child['age']} лет")
