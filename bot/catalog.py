@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .adventures import Adventures
 from .config import Config
+from .commerce import Commerce
 from .storage import Store
 
 
@@ -25,9 +26,15 @@ def main():
         access.add_argument("code")
         if name != "revoke":
             access.add_argument("days", type=int)
+    free = commands.add_parser("grant-purchase", help="Выдать право на одно прохождение без оплаты")
+    free.add_argument("buyer", type=int, help="Telegram ID покупателя")
+    free.add_argument("code")
+    commands.add_parser("payments", help="Показать покупки, платежи и возвраты для сверки")
     finish = commands.add_parser("finish", help="Завершить прохождение")
     finish.add_argument("run", type=int)
     commands.add_parser("profiles", help="Показать номера профилей для организатора")
+    intake = commands.add_parser("intake", help="Посмотреть участников и ответы для выбранного прохождения")
+    intake.add_argument("run", type=int)
     runs = commands.add_parser("runs", help="Показать номера прохождений для профиля")
     runs.add_argument("child", type=int)
     args = parser.parse_args()
@@ -48,6 +55,46 @@ def main():
             if not service.access.change(args.command, args.child, args.code, getattr(args, "days", None)):
                 parser.error("Проверьте профиль, код, срок и состояние доступа.")
             print("Доступ обновлён.")
+        elif args.command == "grant-purchase":
+            row = store.one(
+                """SELECT v.id FROM adventure_versions v JOIN products p ON p.id=v.product_id
+                   WHERE p.code=? ORDER BY v.version DESC LIMIT 1""", args.code,
+            )
+            if not row or not Commerce(store).grant(args.buyer, row[0]):
+                parser.error("Проверьте код приключения и аккаунт родителя. Родитель должен открыть бота.")
+            print("Право выдано. Оно доступно в разделе «Мои приключения».")
+        elif args.command == "payments":
+            for row in store.all(
+                """SELECT o.id,o.state,o.amount,p.charge_id,p.kind,r.state AS refund
+                   FROM orders o LEFT JOIN payments p ON p.order_id=o.id
+                   LEFT JOIN refunds r ON r.charge_id=p.charge_id ORDER BY o.id DESC"""
+            ):
+                print(f"{row['id']} {row['state']} {row['amount']} XTR "
+                      f"{row['charge_id'] or ''} {row['kind'] or ''} {row['refund'] or ''}")
+            for row in store.all("SELECT charge_id,amount,currency FROM payment_exceptions ORDER BY received_at"):
+                print(f"Требуется сверка {row['charge_id']} {row['amount']} {row['currency']}")
+        elif args.command == "intake":
+            run = store.one(
+                """SELECT r.*,v.title,v.content,w.local_date FROM adventure_runs r
+                   JOIN adventure_versions v ON v.id=r.version_id
+                   LEFT JOIN adventure_wizards w ON w.run_id=r.id WHERE r.id=?""", args.run,
+            )
+            if not run:
+                parser.error("Прохождение не найдено.")
+            print(f"{run['title']} | {run['status']} | {run['local_date'] or 'начало по договорённости'}")
+            questions = {q["key"]: q for q in json.loads(run["content"]).get("questions", [])}
+            for child in service.members(args.run):
+                print(f"\n{child['name']}, {child['age']} лет")
+                for answer in store.all("SELECT question_key,answer FROM adventure_answers WHERE run_id=? AND child_id=?",
+                                        args.run, child["id"]):
+                    question = questions.get(answer["question_key"], {})
+                    value = json.loads(answer["answer"])
+                    options = question.get("options", [])
+                    if isinstance(value, list) and options:
+                        value = ", ".join(options[index] for index in value)
+                    elif type(value) is int and options:
+                        value = options[value]
+                    print(f"{question.get('text', 'Как будете читать?')} {value if value is not None else 'Пропущен'}")
         elif args.command == "profiles":
             for row in store.all("SELECT id,name,age,parent_id FROM children WHERE status<>'deleting' ORDER BY parent_id,id"):
                 print(f"№{row['id']} · {row['name']}, {row['age']} лет · семья №{row['parent_id']}")

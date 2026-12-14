@@ -32,8 +32,8 @@ def validate_content(data):
     if data["format"] == "author" and len({b["author"].strip().casefold() for b in books}) != 1:
         raise ValueError("Для этого формата укажите произведения одного автора.")
     ages = data.get("age")
-    if not isinstance(ages, list) or len(ages) != 2 or any(type(a) is not int for a in ages) or not 0 <= ages[0] <= ages[1] <= 17:
-        raise ValueError("Укажите возрастной диапазон от 0 до 17.")
+    if not isinstance(ages, list) or len(ages) != 2 or any(type(a) is not int for a in ages) or not 0 <= ages[0] <= ages[1] <= 999:
+        raise ValueError("Укажите возрастной диапазон.")
     if type(data.get("days")) is not int or not 1 <= data["days"] <= 3650:
         raise ValueError("Укажите продолжительность в днях.")
     cover = data.get("cover")
@@ -59,6 +59,19 @@ def validate_content(data):
             or any(not text_field(option, 55) for option in options) or len(set(options)) != len(options)
         ):
             raise ValueError("Проверьте варианты ответа.")
+    if type(data.get("commercial", False)) is not bool:
+        raise ValueError("Параметр commercial должен быть логическим.")
+    if data.get("stars") is not None and (type(data["stars"]) is not int or not 1 <= data["stars"] <= 10000):
+        raise ValueError("Цена должна быть целым числом Stars.")
+    for field, limit in (("subtitle", 120), ("includes", 800), ("participation_terms", 800), ("spoilers", 280)):
+        if field in data and not text_field(data[field], limit):
+            raise ValueError(f"Проверьте поле {field}.")
+    illustrations = data.get("illustrations", [])
+    if not isinstance(illustrations, list) or any(
+        not text_field(item, 500) or not (item.startswith("https://") or re.fullmatch(r"[A-Za-z0-9_-]+", item))
+        for item in illustrations
+    ):
+        raise ValueError("Проверьте список иллюстраций.")
     return data
 
 
@@ -105,8 +118,10 @@ class Adventures:
                WHERE m.run_id=? ORDER BY c.id""", run_id,
         )
 
-    def can_join(self, child, code):
-        return (child["status"] != "deleting" and self.access.valid(child["id"], code)
+    def can_join(self, child, code, run_id=None):
+        right = self.store.one("SELECT state FROM participation_rights WHERE run_id=?", run_id) if run_id else None
+        has_access = right["state"] == "valid" if right else self.access.valid(child["id"], code)
+        return (child["status"] != "deleting" and has_access
                 and consent_allows_play(self.store, child["id"])
                 and self.store.one("SELECT 1 FROM consents WHERE child_id=? AND revoked_at IS NULL", child["id"]))
 
@@ -145,13 +160,13 @@ class Adventures:
             run = self.run(owner, run_id)
             child = self.store.owner(owner, child_id)
             if (not run or run["kind"] != "family" or run["status"] != "draft" or not child
-                    or not self.can_join(child, run["code"]) or self.open_for(child_id, run["product_id"])):
+                    or not self.can_join(child, run["code"], run["id"]) or self.open_for(child_id, run["product_id"])):
                 return False
             return bool(db.execute("INSERT INTO adventure_members VALUES (?,?)", (run_id, child_id)).rowcount)
 
     def draft_valid(self, run, child_id):
         return (run and run["status"] == "draft" and any(
-            child["id"] == child_id and self.can_join(child, run["code"]) for child in self.members(run["id"])
+            child["id"] == child_id and self.can_join(child, run["code"], run["id"]) for child in self.members(run["id"])
         ))
 
     def answer(self, owner, run_id, child_id, key, value):
@@ -183,7 +198,7 @@ class Adventures:
                 return False
             expected = {q["key"] for q in json.loads(run["content"]).get("questions", [])}
             for child in members:
-                if not self.can_join(child, run["code"]):
+                if not self.can_join(child, run["code"], run["id"]):
                     return False
                 answered = self.store.all(
                     "SELECT question_key FROM adventure_answers WHERE run_id=? AND child_id=?", run_id, child["id"],
@@ -199,7 +214,9 @@ class Adventures:
             run = self.run(owner, run_id)
             if (not run or run["status"] not in ("draft", "ready", "paused")
                     or (revision is not None and revision != run["connection_revision"])
-                    or mode not in ("shared", "separate") or (mode == "separate" and run["kind"] == "family")):
+                    or mode not in ("shared", "separate")
+                    or (mode == "separate" and (run["kind"] == "family"
+                        or any(child["age"] >= 18 for child in self.members(run_id))))):
                 return False
             if run["mode"] != mode:
                 self.clear_connection(db, run_id)
@@ -230,7 +247,7 @@ class Adventures:
 
     def connectable(self, run):
         return (run and run["status"] == "ready" and run["permitted_at"] is not None
-                and (members := self.members(run["id"])) and all(self.can_join(c, run["code"]) for c in members))
+                and (members := self.members(run["id"])) and all(self.can_join(c, run["code"], run["id"]) for c in members))
 
     def issue(self, owner, run_id, mode, revision=None):
         token = secrets.token_urlsafe(24)

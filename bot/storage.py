@@ -3,6 +3,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
+from .commerce_schema import SCHEMA as COMMERCE_SCHEMA
 from .adventure_schema import PARENT_FLOW_SCHEMA, SCHEMA as ADVENTURE_SCHEMA, WIZARD_SCHEMA
 
 SCHEMA = """
@@ -117,7 +118,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS current_entitlement
 """
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 TWO_BOT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_identities (
     role TEXT PRIMARY KEY CHECK (role IN ('parent', 'game')),
@@ -151,9 +152,45 @@ class Store:
                     self.db.executescript(
                         "BEGIN IMMEDIATE;\n" + schema + f"\nPRAGMA user_version = {target};\nCOMMIT;"
                     )
+            if version < 5:
+                self.migrate_commerce()
         except Exception:
             self.db.close()
             raise
+
+    def migrate_commerce(self):
+        # Rebuild the age constraint without running ON DELETE actions on existing children.
+        self.db.execute("PRAGMA foreign_keys=OFF")
+        try:
+            self.db.executescript("""
+                BEGIN IMMEDIATE;
+                DROP TRIGGER IF EXISTS retire_child_prompts;
+                CREATE TABLE children_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_id INTEGER NOT NULL REFERENCES parents(id),
+                    name TEXT NOT NULL,
+                    age INTEGER NOT NULL CHECK(age>=0),
+                    mode TEXT NOT NULL CHECK(mode IN ('shared','separate')),
+                    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','active','paused','deleting'))
+                );
+                INSERT INTO children_new SELECT * FROM children;
+                UPDATE sqlite_sequence SET seq=max(seq,COALESCE(
+                    (SELECT seq FROM sqlite_sequence WHERE name='children'),0)) WHERE name='children_new';
+                INSERT INTO sqlite_sequence(name,seq)
+                    SELECT 'children_new',seq FROM sqlite_sequence WHERE name='children'
+                    AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='children_new');
+                DROP TABLE children;
+                ALTER TABLE children_new RENAME TO children;
+            """ + COMMERCE_SCHEMA)
+            if self.db.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("Обновление базы не прошло проверку связей.")
+            self.db.execute("PRAGMA user_version=5")
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        finally:
+            self.db.execute("PRAGMA foreign_keys=ON")
 
     @contextmanager
     def transaction(self):
@@ -236,5 +273,10 @@ class Store:
                     "UPDATE parents SET active_child=? WHERE id=? AND active_child IS NULL",
                     (child_id, parent_id),
                 )
+            pending_role = self.one("SELECT role FROM purchase_registration WHERE parent_id=?", parent_id)
+            role = pending_role["role"] if pending_role else "minor"
+            if (draft["age"] >= 18) != (role == "self"):
+                raise ValueError("Возраст не соответствует выбранному способу участия.")
+            db.execute("INSERT INTO profile_roles VALUES (?,?)", (child_id, role))
             db.execute("DELETE FROM registration WHERE parent_id=?", (parent_id,))
             return child_id

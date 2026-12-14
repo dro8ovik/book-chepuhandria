@@ -116,7 +116,7 @@ async def test_family_registration_return_and_next_child_automatic(store):
     assert "другой псевдоним" in ui.bot.messages[-1].text
     await press(ui, "Оставить как есть")
     assert "Шаг 1 из 5" in ui.bot.messages[-1].text
-    assert ui.bot.messages[-1].button("✓ Лис")
+    assert ui.bot.messages[-1].button("Выбран: Лис")
     assert ui.bot.messages[-1].button("Лис, 9 лет · профиль 2")
     await press(ui, "Сова")
     await press(ui, "Продолжить")
@@ -124,7 +124,7 @@ async def test_family_registration_return_and_next_child_automatic(store):
     assert "Сова" in ui.bot.messages[-1].text
     assert "Анкета заполнена" in ui.bot.messages[-1].text
     await press(ui, "Пока нет")
-    assert "Разрешение на контакт" in ui.bot.messages[-1].text
+    assert "Разрешение на общение" in ui.bot.messages[-1].text
     assert store.one("SELECT count(*) FROM adventure_answers")[0] == 2
 
 
@@ -220,7 +220,7 @@ def test_v2_upgrade_keeps_partial_answers_and_retires_previous_buttons(tmp_path)
     updated = Store(path)
     try:
         flow = Enrollment(Adventures(updated, lambda: 100))
-        assert updated.one("PRAGMA user_version")[0] == 4
+        assert updated.one("PRAGMA user_version")[0] == 5
         assert flow.question_rows(1) == {(1, "read"): 1}
         assert flow.missing(flow.service.run(10, 1))[1]["key"] == "choices"
         assert updated.one("SELECT action FROM parent_prompts WHERE message_id=500")[0] == "closed"
@@ -252,8 +252,7 @@ async def test_new_parent_completes_first_adventure_without_an_existing_profile(
     ui = ui_for(store, service)
     ui.adventures.game_bot = NS(id=456, me=AsyncMock(return_value=NS(username="test_cat")))
     await ui.start(10)
-    await press(ui, "Продолжить")
-    await press(ui, "Все приключения")
+    await press(ui, "Выбрать приключение")
     await press(ui, "Путешествие")
     await press(ui, "Для одного ребёнка")
     await press(ui, "Добавить ребёнка")
@@ -264,7 +263,7 @@ async def test_new_parent_completes_first_adventure_without_an_existing_profile(
     child = store.one("SELECT id FROM children")[0]
     assert service.access.change("grant", child, "castle", 7)
     await press(ui, "Александрино")
-    assert "Разрешение на контакт" in ui.bot.messages[-1].text
+    assert "Разрешение на общение" in ui.bot.messages[-1].text
     await press(ui, "Разрешаю")
     await press(ui, "Как можно скорее")
     await press(ui, "В моём Telegram")

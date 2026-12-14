@@ -169,7 +169,7 @@ def test_version_one_to_two_migration_keeps_existing_rows(tmp_path):
     for _ in range(2):
         opened = Store(path)
         try:
-            assert opened.one("PRAGMA user_version")[0] == 4
+            assert opened.one("PRAGMA user_version")[0] == 5
             assert tuple(opened.one("SELECT * FROM message_routes")) == (10, 78, 4)
             assert opened.owner(10, 4)["name"] == "Лис"
             assert opened.one("SELECT thread_id FROM admin_topics")[0] == 101

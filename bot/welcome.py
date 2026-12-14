@@ -26,12 +26,6 @@ async def welcome_child(store, bot, config, child_id):
         # Even a network failure can mean Telegram delivered the message.
         return
     remember(store, chat, welcome.message_id, child_id)
-    if config.video:
-        try:
-            video = await bot.send_video(chat, config.video)
-        except TelegramAPIError:
-            return
-        remember(store, chat, video.message_id, child_id)
 
 
 def remember(store, chat, message_id, child_id):

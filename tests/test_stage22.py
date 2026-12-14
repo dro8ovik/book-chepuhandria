@@ -81,7 +81,7 @@ async def test_parent_text_never_falls_through_to_other_child_with_two_runs_and_
             await dp.feed_update(bot, event(4, "24.12.2099"))
             assert Enrollment(Adventures(reopened)).flow(two)["local_date"] == "2099-12-24"
             await dp.feed_update(bot, event(5, "/menu"))
-            assert bot.session.make_request.await_args.args[1].text == "Меню родителя"
+            assert bot.session.make_request.await_args.args[1].text == "С чего начнём?"
             await dp.feed_update(bot, event(6, "Александрино"))
             await dp.feed_update(bot, event(7, "Заметка", reply=request))
             await dp.feed_update(bot, event(8, "Неизвестное сообщение", reply=700))
@@ -209,7 +209,7 @@ async def test_configures_standard_telegram_command_button():
     await configure_parent_menu(bot)
     assert isinstance(bot.set_chat_menu_button.await_args.kwargs["menu_button"], MenuButtonCommands)
     assert isinstance(bot.set_my_commands.await_args.kwargs["scope"], BotCommandScopeAllPrivateChats)
-    assert [command.command for command in bot.set_my_commands.await_args.args[0]] == ["start", "menu"]
+    assert [command.command for command in bot.set_my_commands.await_args.args[0]] == ["start", "menu", "terms", "paysupport"]
 
 
 def test_upgrade_from_v3_keeps_pending_calendar_and_closes_city_prompt(store):
@@ -226,7 +226,7 @@ def test_upgrade_from_v3_keeps_pending_calendar_and_closes_city_prompt(store):
     reopened = Store(store.one("PRAGMA database_list")["file"])
     try:
         migrated = Enrollment(Adventures(reopened))
-        assert reopened.one("PRAGMA user_version")[0] == 4
+        assert reopened.one("PRAGMA user_version")[0] == 5
         assert (migrated.flow(run)["step"], migrated.flow(run)["local_date"]) == (5, "2099-12-24")
         assert migrated.flow(run)["permission"]
         assert reopened.one("SELECT action FROM parent_prompts WHERE chat_id=10 AND message_id=500")[0] == "closed"

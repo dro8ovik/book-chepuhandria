@@ -47,10 +47,10 @@ async def test_child_welcome_once_when_both_conditions_met(store, activate_first
     assert not store.one("SELECT id FROM parents WHERE telegram_id=20")
     await ui.start(90, f"invite_{invite}")
     assert "недоступно" in bot.send_message.await_args.args[1]
-    bot.send_video.assert_awaited_once_with(20, "fictional_video")
-    welcome = [call.args[1] for call in bot.send_message.await_args_list if "к тебе обращается" in call.args[1]]
+    bot.send_video.assert_not_awaited()
+    welcome = [call.args[1] for call in bot.send_message.await_args_list if "к Вам обращается" in call.args[1]]
     assert len(welcome) == 1 and "Лис" in welcome[0]
-    assert store.one("SELECT child_id FROM message_routes WHERE chat_id=20 AND message_id=502")[0] == child
+    assert store.one("SELECT child_id FROM message_routes WHERE chat_id=20 AND message_id=501")[0] == child
 
 
 @pytest.mark.asyncio
@@ -190,7 +190,7 @@ async def test_material_consent_change_can_gate_play_until_explicit_renewal(stor
     yes = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
     await ui.callback(10, yes)
     assert messages.route(10, child)
-    welcome_texts = [c.args[1] for c in bot.send_message.await_args_list if "к тебе обращается" in c.args[1]]
+    welcome_texts = [c.args[1] for c in bot.send_message.await_args_list if "к Вам обращается" in c.args[1]]
     assert len(welcome_texts) == 1
     assert not any("мультфильм" in c.args[1].casefold() for c in bot.send_message.await_args_list)
     bot.send_video.assert_not_awaited()

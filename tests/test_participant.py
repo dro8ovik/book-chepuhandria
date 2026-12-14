@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import SendVideo
+from aiogram.methods import SendPhoto
 
 from bot.config import Config
 from bot.participant import Participant
@@ -14,13 +14,13 @@ from test_registration import store  # noqa: F401
 @pytest.mark.asyncio
 async def test_intro_failure_and_repeat_start(store):
     bot = AsyncMock()
-    bot.send_video.side_effect = TelegramBadRequest(SendVideo(chat_id=10, video="video"), "bad video")
-    ui = Participant(store, bot, Config("token", -100, frozenset({1}), video="video"))
+    bot.send_photo.side_effect = TelegramBadRequest(SendPhoto(chat_id=10, photo="photo"), "bad photo")
+    ui = Participant(store, bot, Config("token", -100, frozenset({1}), hosts_photo="photo"))
     await ui.start(10)
-    assert bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Продолжить"
+    assert bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text == "Выбрать приключение"
     await ui.start(10)
-    assert bot.send_video.await_count == 1
-    assert bot.send_message.await_args.args[1] == "Меню родителя"
+    assert bot.send_photo.await_count == 1
+    assert bot.send_message.await_args.args[1] == "С чего начнём?"
 
 
 @pytest.mark.asyncio

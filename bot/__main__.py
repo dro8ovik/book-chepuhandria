@@ -4,6 +4,8 @@ from contextlib import AsyncExitStack
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatMemberStatus
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TEST
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, ErrorEvent, MenuButtonCommands, Message
@@ -47,7 +49,11 @@ def dispatcher(store, bot, config, game_bot=None):
     @dp.update.outer_middleware()
     async def process_update_once(handler, update, data):
         incoming_bot = data["bot"]
-        if incoming_bot.id not in bot_ids or not store.claim_update(incoming_bot.id, update.update_id):
+        if incoming_bot.id not in bot_ids:
+            return
+        payment = update.pre_checkout_query or (update.message and
+                  (update.message.successful_payment or update.message.refunded_payment))
+        if not payment and not store.claim_update(incoming_bot.id, update.update_id):
             return
         return await handler(update, data)
 
@@ -58,6 +64,13 @@ def dispatcher(store, bot, config, game_bot=None):
     router = Router(name="parent")
     router.message.filter(is_parent)
     router.callback_query.filter(is_parent)
+    async def refund(message, command):
+        await ui.shop.refund(message, command, admin)
+
+    router.pre_checkout_query.filter(is_parent)
+    router.pre_checkout_query.register(ui.shop.pre_checkout)
+    router.message.register(refund, F.chat.id == config.group, Command("refund_star"))
+    router.message.register(ui.shop.refunded, F.chat.type == "private", F.refunded_payment)
     router.message.register(admin.handle, F.chat.id == config.group)
     private = Router()
     private.message.filter(F.chat.type == "private", F.from_user.id == F.chat.id)
@@ -73,6 +86,17 @@ def dispatcher(store, bot, config, game_bot=None):
             return
         store.parent(message.chat.id)
         await ui.open_menu(message.chat.id)
+
+    private.message.register(ui.shop.payment, F.successful_payment)
+
+
+    @private.message(Command("terms"))
+    async def purchase_terms(message):
+        await ui.shop.terms(message.chat.id)
+
+    @private.message(Command("paysupport"))
+    async def payment_support(message):
+        await ui.shop.support(message.chat.id)
 
     @private.message(F.text.startswith("/"))
     async def unknown_command(message):
@@ -151,7 +175,9 @@ async def check_staff_access(bot, group_id, *, game=False):
 async def configure_parent_menu(bot):
     await bot.set_my_commands(
         [BotCommand(command="start", description="Открыть бота"),
-         BotCommand(command="menu", description="Родительское меню")],
+         BotCommand(command="menu", description="Главное меню"),
+         BotCommand(command="terms", description="Условия покупки"),
+         BotCommand(command="paysupport", description="Помощь с оплатой")],
         scope=BotCommandScopeAllPrivateChats(),
     )
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -160,8 +186,11 @@ async def configure_parent_menu(bot):
 async def main():
     config = Config.from_environment()
     async with AsyncExitStack() as sessions:
-        parent = await sessions.enter_async_context(Bot(config.token))
-        game = await sessions.enter_async_context(Bot(config.game_token)) if config.game_token else None
+        if config.stars_test and (config.database == "chepuhandria.sqlite3" or not config.game_token):
+            raise ValueError("Для тестовых платежей укажите отдельную базу DATABASE_PATH и оба тестовых токена.")
+        parent = await sessions.enter_async_context(Bot(config.token, session=AiohttpSession(api=TEST) if config.stars_test else None))
+        game = (await sessions.enter_async_context(Bot(config.game_token, session=AiohttpSession(api=TEST)
+                                                        if config.stars_test else None)) if config.game_token else None)
         if game is not None and parent.id == game.id:
             raise ValueError("Для родительского и игрового ботов нужны разные токены.")
         await check_staff_access(parent, config.group)

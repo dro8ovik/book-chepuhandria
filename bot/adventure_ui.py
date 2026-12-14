@@ -116,35 +116,51 @@ class AdventureMenu:
         entries = self.service.catalog(offset)
         buttons = [(r["title"][:60], f"ad:card:{r['id']}") for r in entries[:8]]
         if offset:
-            buttons.append(("← Назад", f"ad:catalog:{max(0, offset - 8)}"))
+            buttons.append(("Назад", f"ad:catalog:{max(0, offset - 8)}"))
         if len(entries) > 8:
-            buttons.append(("Дальше →", f"ad:catalog:{offset + 8}"))
-        await self.show(chat, "Все приключения" if entries else "Приключений пока нет.",
-                        buttons + [("В меню", "menu")], prompt)
+            buttons.append(("Дальше", f"ad:catalog:{offset + 8}"))
+        await self.show(chat, "В моей библиотеке немало любопытных историй. Некоторые из них заслуживают отдельного расследования.\n\n"
+                        "Какое дело Вас заинтересует?" if entries else "В библиотеке пока нет открытых приключений.",
+                        buttons + [("Назад", "menu")], prompt)
 
     async def card(self, chat, ident, prompt):
         version = self.store.one("SELECT * FROM adventure_versions WHERE id=?", ident)
         if not version:
             return
         content = json.loads(version["content"])
-        books = "\n".join(f"• {book['title']} — {book['author']}" for book in content["books"])
-        description = (f"{version['title']}\n\n{content['description']}\n\n"
-                       f"Возраст: {content['age'][0]}–{content['age'][1]} лет. Длительность: {content['days']} дн.\n\n{books}")
+        from html import escape
+
+        def shortened(value, limit):
+            raw = value.encode("utf-16-le")
+            return value if len(raw) <= limit * 2 else raw[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+
+        books = "\n".join(f"{book['title']}, {book['author']}" for book in content["books"])
+        age = f"{content['age'][0]}–{content['age'][1]} лет"
+        paragraphs = [escape(content["subtitle"])] if content.get("subtitle") else []
+        paragraphs += [escape(shortened(content["description"], 1200))]
+        for key in ("includes", "spoilers", "participation_terms"):
+            if content.get(key):
+                paragraphs.append(escape(shortened(content[key], 650)))
+        paragraphs.extend([escape(shortened(books, 360)), f"Продолжительность {content['days']} дней.\nРекомендованный возраст {age}."])
+        buttons = [("Назад", "ad:catalog:0")]
+        if content.get("commercial"):
+            price = content.get("stars")
+            if price:
+                paragraphs.append(f"Стоимость {price} Telegram Stars.")
+            if not price or not self.ui.shop.enabled:
+                paragraphs.append("Продажи пока не открыты.")
+            else:
+                buttons.insert(0, ("Хочу в приключение!", f"shop:offer:{ident}"))
+        else:
+            buttons.insert(0, ("Для одного ребёнка", f"ad:pick:{ident}:i"))
         if content.get("cover"):
             try:
                 await self.bot.send_photo(chat, content["cover"])
             except TelegramAPIError:
                 pass
-        if len(description.encode("utf-16-le")) > 7800:
-            description = description.encode("utf-16-le")[:7700].decode("utf-16-le", errors="ignore") + "…"
-        from html import escape
-
-        title, _, body = description.partition("\n\n")
-        body = escape(body).replace("Возраст:", "<b>Возраст</b>").replace(". Длительность:", "\n<b>Продолжительность</b>")
-        screen = await self.ui.screen(chat, f"<b>{escape(title)}</b>\n\n{body}",
-                             ("Для одного ребёнка", f"ad:pick:{ident}:i"),
-                             ("Для всей семьи", f"ad:pick:{ident}:f"),
-                             ("Назад в каталог", "ad:catalog:0"), prompt=prompt, parse_mode="HTML")
+        body = "\n\n".join(paragraphs)
+        screen = await self.ui.screen(chat, f"<b>{escape(version['title'])}</b>\n\n{body}",
+                                      *buttons, prompt=prompt, parse_mode="HTML")
         await self.focus(chat, screen)
 
     async def list_runs(self, chat, history, child_id=0, prompt=None, offset=0):
@@ -169,15 +185,20 @@ class AdventureMenu:
                                      + (" · " + labels[c["id"]].split(" · ", 1)[1]
                                         if " · " in labels.get(c["id"], "") else "") for c in members)
             buttons.append((f"{row['title'][:23]} · {short_names[:25]} · {kind}", f"ad:run:{row['id']}"))
-            if row["status"] == "draft":
+            if row["status"] == "draft" and not self.store.one("SELECT 1 FROM participation_rights WHERE run_id=?", row["id"]):
                 buttons.append((f"Управление: {short_names[:35]}", f"ad:draft_settings:{row['id']}"))
         page = "history" if history else "mine"
+        if not history and not child_id and offset == 0:
+            purchases = self.ui.shop.buttons(chat)
+            if purchases:
+                buttons = purchases + buttons
+                lines.insert(0, "Здесь можно продолжить покупку или выбрать участника оплаченного приключения.")
         if not history and not child_id and offset == 0 and self.wizard.state.selection(chat):
             buttons.insert(0, ("Продолжить выбор участников", "wiz:selection"))
         if offset:
-            buttons.append(("← Назад", f"ad:{page}:{child_id}:{max(0, offset - 8)}"))
+            buttons.append(("Назад", f"ad:{page}:{child_id}:{max(0, offset - 8)}"))
         if len(runs) > 8:
-            buttons.append(("Дальше →", f"ad:{page}:{child_id}:{offset + 8}"))
+            buttons.append(("Дальше", f"ad:{page}:{child_id}:{offset + 8}"))
         await self.show(chat, title + "\n\n" + ("\n\n".join(lines) or "Пока здесь пусто."),
                         buttons + [("В меню", "menu")], prompt)
 
@@ -211,7 +232,7 @@ class AdventureMenu:
         buttons = []
         if settings and state in ("ready", "paused"):
             buttons.extend([("Изменить дату", f"ad:date:{ident}"), ("Начать без отсрочки", f"ad:now:{ident}")])
-            if run["kind"] == "individual":
+            if run["kind"] == "individual" and all(c["age"] < 18 for c in members):
                 mode = "separate" if run["mode"] == "shared" else "shared"
                 buttons.append(("В отдельном аккаунте" if mode == "separate" else "В чате родителя",
                                 f"ad:change:{ident}:{mode}:{revision}"))
@@ -245,7 +266,7 @@ class AdventureMenu:
                 if run["not_before"] else "как можно скорее")
         mode_text = "в чате родителя" if run["mode"] == "shared" else "в отдельном аккаунте"
         kind = "семейное" if run["kind"] == "family" else "индивидуальное"
-        access = all(self.service.can_join(c, run["code"]) for c in members)
+        access = all(self.service.can_join(c, run["code"], ident) for c in members)
         waiting = state == "ready" and flow and not connected
         if waiting:
             buttons.append(("Назад к оформлению", f"ad:reopen:{ident}:{revision}"))
@@ -262,6 +283,9 @@ class AdventureMenu:
             text += "\nДоступ оформлен не для всех участников или истёк."
         if notice:
             text = f"{notice}\n\n{text}"
+        purchase = self.store.one("SELECT order_id FROM participation_rights WHERE run_id=?", ident)
+        if purchase and purchase["order_id"] and (settings or state in ("completed", "cancelled")):
+            buttons.append(("Условия покупки", f"shop:terms:{purchase['order_id']}"))
         if state in ("ready", "paused"):
             buttons.append(("Назад к приключению" if settings else "Настройки",
                             f"ad:{'run' if settings else 'settings'}:{ident}"))
@@ -303,7 +327,7 @@ class AdventureMenu:
 
     @staticmethod
     def choices(question, selected):
-        buttons = [(("✓ " if i in selected else "") + option, f"ad:q:{i}")
+        buttons = [(("Выбрано: " if i in selected else "") + option, f"ad:q:{i}")
                    for i, option in enumerate(question.get("options", []))]
         if question["type"] == "multiple":
             buttons.append(("Готово", "ad:q:done"))
@@ -423,9 +447,9 @@ class AdventureMenu:
         )
         buttons = [(f"{g['name'][:27]} · {g['child'][:23]}", f"ad:accept_gift:{g['id']}") for g in gifts[:8]]
         if offset:
-            buttons.append(("← Назад", f"ad:gifts:{max(0, offset - 8)}"))
+            buttons.append(("Назад", f"ad:gifts:{max(0, offset - 8)}"))
         if len(gifts) > 8:
-            buttons.append(("Дальше →", f"ad:gifts:{offset + 8}"))
+            buttons.append(("Дальше", f"ad:gifts:{offset + 8}"))
         await self.show(chat, "Подарки\nВыберите подарок, чтобы принять его." if gifts else "Новых подарков нет.",
                         buttons + [("В меню", "menu")], prompt)
 

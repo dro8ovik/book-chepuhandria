@@ -70,9 +70,12 @@ class Enrollment:
     def selection(self, chat):
         return self.store.one("SELECT * FROM adventure_picks WHERE chat_id=?", chat)
 
-    def access_reason(self, child, code):
-        if self.service.can_join(child, code):
+    def access_reason(self, child, code, run_id=None):
+        if self.service.can_join(child, code, run_id):
             return ""
+        right = self.store.one("SELECT state FROM participation_rights WHERE run_id=?", run_id) if run_id else None
+        if right:
+            return "Оформление сейчас приостановлено. Напишите организаторам через /paysupport."
         if child["status"] == "deleting":
             return "Этот профиль больше недоступен."
         if self.service.access.valid(child["id"], code):
@@ -137,7 +140,7 @@ class Enrollment:
             run_id = pick["run_id"]
             if run_id:
                 run = self.service.run(chat, run_id)
-                if not run or run["status"] != "draft":
+                if not run or run["status"] != "draft" or self.store.one("SELECT 1 FROM participation_rights WHERE run_id=?", run_id):
                     return None, "Этот шаг больше недоступен."
                 prior = {c["id"] for c in self.service.members(run_id)}
                 # Add first so removing the original sole member cannot delete the run.
@@ -210,7 +213,7 @@ class Enrollment:
     def all_eligible(self, run):
         members = self.service.members(run["id"])
         return (len(members) >= (2 if run["kind"] == "family" else 1)
-                and all(self.service.can_join(child, run["code"]) for child in members))
+                and all(self.service.can_join(child, run["code"], run["id"]) for child in members))
 
     def set_calendar_date(self, owner, ident, chosen, *, advance=False):
         with self.store.transaction() as db:
@@ -237,7 +240,8 @@ class Enrollment:
             if (not run or run["status"] != "draft" or not flow or flow["step"] != 5 or flow["nonce"] != stamp
                     or flow["permission"] != self.service.member_stamp(ident)
                     or self.missing(run) or not self.all_eligible(run) or mode not in ("shared", "separate")
-                    or (run["kind"] == "family" and mode != "shared")):
+                    or ((run["kind"] == "family" or any(c["age"] >= 18 for c in self.service.members(ident)))
+                        and mode != "shared")):
                 return False
             choices = [r["answer"] for r in self.store.all(
                 "SELECT answer FROM adventure_answers WHERE run_id=? AND question_key='_reading_mode'", ident,
@@ -251,7 +255,7 @@ class Enrollment:
         with self.store.transaction() as db:
             run = self.service.run(owner, ident)
             flow = self.flow(ident)
-            if not run or run["status"] != "draft" or not flow or flow["nonce"] != stamp or not flow["delete_pending"]:
+            if not run or run["status"] != "draft" or not flow or flow["nonce"] != stamp or not flow["delete_pending"] or self.store.one("SELECT 1 FROM participation_rights WHERE run_id=?", ident):
                 return False
             db.execute("DELETE FROM adventure_runs WHERE id=?", (ident,))
             return True

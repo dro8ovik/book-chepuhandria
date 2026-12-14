@@ -40,7 +40,7 @@ class WizardMenu:
             ident = child["id"]
             reason = self.state.access_reason(child, version["code"])
             suffix = (" · срок истёк" if "закончился" in reason else " · нет доступа") if reason else ""
-            label = ("✓ " if ident in selected else "") + labels[ident] + suffix
+            label = ("Выбран: " if ident in selected else "") + labels[ident] + suffix
             buttons.append((label[:63], f"wiz:sel:{pick['nonce']}:{ident}"))
         if pick["kind"] == "family":
             buttons.append(("Продолжить", f"wiz:confirm:{pick['nonce']}"))
@@ -66,10 +66,11 @@ class WizardMenu:
         _, labels = self.labels(chat)
         members = self.menu.service.members(ident)
         names = ", ".join(labels.get(c["id"], c["name"]) for c in members)
-        reason = next((reason for c in members if (reason := self.state.access_reason(c, run["code"]))), "")
+        reason = next((reason for c in members if (reason := self.state.access_reason(c, run["code"], ident))), "")
         if reason:
             await self.show(chat, reason, [("К участникам", action("members")), BACK], prompt)
             return
+        purchased = self.store.one("SELECT 1 FROM participation_rights WHERE run_id=?", ident)
         if step == 2 and not overview:
             await self.next(chat, run, prompt)
             return
@@ -79,20 +80,26 @@ class WizardMenu:
             lines = []
             for child in members:
                 total = sum((child["id"], q["key"]) in answers for q in questions)
-                lines.append(f"{'✓ ' if total == len(questions) else ''}{labels[child['id']]} · {total} из {len(questions)}")
+                lines.append(f"{'Готово: ' if total == len(questions) else ''}{labels[child['id']]} · {total} из {len(questions)}")
             text = ("Шаг 2 из 5 · Знакомство с участниками\n\n"
                     "Чтобы Чёрный Кот мог подобрать интересные задания, ответьте на несколько вопросов "
-                    "о вашем ребёнке.\n\n" + "\n".join(lines))
+                    "о Вашем ребёнке.\n\n" + "\n".join(lines))
             buttons = [("Продолжить анкету", action("next"))] if self.state.missing(run) else [
                 ("К разрешению на контакт", action("permission")),
             ]
             if answers:
                 buttons.append(("Посмотреть ответы", action("review")))
-            buttons.append(("Назад к участникам", action("members")))
+            if not purchased:
+                buttons.append(("Назад к участникам", action("members")))
         elif step == 3:
             recipients = names if run["kind"] == "family" else members[0]["name"]
-            text = (f"Шаг 3 из 5 · Разрешение на контакт\n\nРазрешаете Чёрному Коту написать {recipients}? "
-                    "Перед началом приключения каждый ребёнок сможет сам согласиться играть или отказаться.")
+            if len(members) == 1 and members[0]["age"] >= 18:
+                text = "Шаг 3 из 5. Разрешение на общение\n\nМожно Чёрному Коту написать Вам об этом приключении?"
+            else:
+                who = "ребёнком" if run["kind"] == "individual" else "детьми"
+                text = (f"Шаг 3 из 5. Разрешение на общение\n\n{recipients}\n\n"
+                        f"Разрешаете Чёрному Коту начать общение с {who}? "
+                        "Каждый ребёнок сможет самостоятельно решить, хочет ли он играть.")
             buttons = [("Разрешаю", action("permit")), ("Не сейчас", action("later")), ("Назад", action("forms"))]
         elif step == 4:
             text = "Шаг 4 из 5 · Дата начала\n\nКогда начнём приключение?"
@@ -101,10 +108,14 @@ class WizardMenu:
             buttons = [("Как можно скорее", action("soon")), ("Выбрать дату", action("date")),
                        ("Назад", action("permission"))]
         else:
+            if (len(members) == 1 and members[0]["age"] >= 18) or run["kind"] == "family":
+                if self.state.finish(chat, ident, "shared", flow["nonce"]):
+                    await self.menu.offer_connection(chat, ident, prompt)
+                    return
             text = ("Шаг 5 из 5 · Подключение\n\nГде будем общаться с Чёрным Котом? "
                     "Отдельный аккаунт подходит, если это разрешено возрастными требованиями Telegram.")
             if run["kind"] == "family":
-                text = "Шаг 5 из 5 · Подключение\n\nГде будем общаться с Чёрным Котом? Для семейного приключения используйте общий чат в вашем Telegram."
+                text = "Шаг 5 из 5 · Подключение\n\nГде будем общаться с Чёрным Котом? Для семейного приключения используйте общий чат в Вашем Telegram."
                 buttons = [("В моём Telegram", action("shared"))]
             else:
                 buttons = [("В моём Telegram", action("shared")), ("В Telegram ребёнка", action("separate"))]
@@ -133,9 +144,9 @@ class WizardMenu:
                             f"wiz:edit:{run['id']}:{flow['nonce']}:{child['id']}:{index}"))
         navigation = f"wiz:review:{run['id']}:{flow['nonce']}"
         if page > 0:
-            visible.append(("← Назад к предыдущим ответам", f"{navigation}:{page - 1}"))
+            visible.append(("Назад к предыдущим ответам", f"{navigation}:{page - 1}"))
         if (page + 1) * 3 < len(entries):
-            visible.append(("Следующие ответы →", f"{navigation}:{page + 1}"))
+            visible.append(("Следующие ответы", f"{navigation}:{page + 1}"))
         await self.show(chat, "Шаг 2 из 5 · Ответы\n\n" + ("\n\n".join(lines) or "Ответов пока нет."),
                         visible + [("Назад", f"wiz:forms:{run['id']}:{flow['nonce']}")], prompt)
 
@@ -337,9 +348,9 @@ class WizardMenu:
             if pick["run_id"] and action != "apply":
                 prior = {c["id"] for c in self.menu.service.members(pick["run_id"])}
                 if prior - set(json.loads(pick["selected"])):
-                    await self.show(chat, "Ответы исключённых детей будут удалены из этого черновика.",
-                                    [("Сохранить новый состав", f"wiz:apply:{pick['nonce']}"),
-                                     ("Назад", f"ad:run:{pick['run_id']}")], prompt)
+                    await self.show(chat, "Сохраним новый состав участников?\n\nОтветы детей, которые отправятся в приключение, сохранятся. Для остальных анкеты этого приключения нужно будет заполнить заново, если они решат присоединиться.",
+                                    [("Сохранить состав", f"wiz:apply:{pick['nonce']}"),
+                                     ("Вернуться к выбору", f"ad:run:{pick['run_id']}")], prompt)
                     return
             run_id, notice = self.state.confirm_selection(chat, pick["nonce"])
             if run_id:
@@ -370,7 +381,9 @@ class WizardMenu:
         elif action == "erase":
             if self.state.delete(chat, ident, args[1]):
                 await self.menu.list_runs(chat, False, prompt=prompt)
-        elif action == "members" and step == 2:
+        elif action == "members" and step == 2 and not self.store.one(
+            "SELECT 1 FROM participation_rights WHERE run_id=?", ident,
+        ):
             self.state.move(ident, 1)
             self.state.pick(chat, run["version_id"], run["kind"], ident)
             await self.selection(chat, prompt)
